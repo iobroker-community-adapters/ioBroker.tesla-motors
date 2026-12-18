@@ -104,4 +104,15 @@ describe('Vehicle command compatibility helper', () => {
       level: 2,
     });
   });
+
+  it('sends share timestamps in milliseconds', async () => {
+    const before = Date.now();
+    const payload = await buildFleetVehicleCommandPayload('share', undefined, 'Berlin');
+    const after = Date.now();
+
+    expect(payload.timestamp_ms).to.be.a('number');
+    expect(payload.timestamp_ms).to.be.at.least(before);
+    expect(payload.timestamp_ms).to.be.at.most(after);
+    expect(payload.value['android.intent.extra.TEXT']).to.equal('Berlin');
+  });
 });
