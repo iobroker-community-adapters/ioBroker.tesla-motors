@@ -201,6 +201,15 @@ describe('Fleet Telemetry helper', () => {
     });
   });
 
+  it('never rounds a fractional telemetry interval down to 0', () => {
+    expect(parseTelemetryFieldsConfig({ Soc: 0.4 })).to.deep.equal({
+      Soc: { interval_seconds: 1, minimum_delta: 1 },
+    });
+    expect(parseTelemetryFieldsConfig('{"Soc":{"interval_seconds":0.49}}')).to.deep.equal({
+      Soc: { interval_seconds: 1, minimum_delta: 1 },
+    });
+  });
+
   it('applies default telemetry minimum_delta values when omitted', () => {
     const fields = parseTelemetryFieldsConfig({
       Soc: { interval_seconds: 60 },
