@@ -102,6 +102,11 @@ Keeper. Start climate first with `auto_conditioning_start` (or enable Climate
 Keeper) before sending these commands. If climate is off, Tesla rejects the
 command with `cabin comfort remote settings not enabled`.
 
+Write the boolean `true` to press a button. Releasing it (`false`) does not send
+another command. On/off settings such as `set_sentry_mode` accept both boolean
+values. Use positive whole numbers for `set_charging_amps-charging_amps` and
+`set_charge_limit` (at most 100%). To stop charging, use `charge_stop`, not 0 A.
+
 ### Field Description
 
 - df: driver front
