@@ -49,8 +49,11 @@ describe('Fleet OAuth session', () => {
 
   beforeEach(() => {
     clock = createClock();
+    sinon.stub(Date, 'now').callsFake(() => clock.now);
     setupAdapter(sinon.stub().resolves({ data: { ...tokens } }));
   });
+
+  afterEach(() => Date.now.restore());
 
   function setupAdapter(requestClient) {
     adapter = createAdapter({ config: { ...login } });
@@ -308,6 +311,34 @@ describe('Fleet OAuth session', () => {
     expect((await storedSession()).refresh_token).to.equal('private-late');
   });
 
+  it('does not start regular or location polling if unload interrupts the first poll', async () => {
+    const poll = Promise.withResolvers();
+    const started = Promise.withResolvers();
+    adapter.config.locationInterval = 30;
+    adapter.updateDevices.callsFake(() => {
+      started.resolve();
+      return poll.promise;
+    });
+    const ready = start({});
+    await started.promise;
+    await adapter.onUnload(() => {});
+    poll.resolve();
+    await ready;
+    expect(adapter.updateDevices.callCount).to.equal(1);
+    expect(clock.countTimers()).to.equal(0);
+  });
+
+  it('does not accept an access-only token that expires while being saved', async () => {
+    const { writing, release } = pauseSessionWrite();
+    const accepting = adapter.acceptSession({ access_token: tokens.access_token, expires_in: 60 });
+    await writing;
+    await clock.tickAsync(60000);
+    release();
+    expect(await accepting).to.equal(false);
+    expect((await adapter.getStateAsync('info.connection')).val).to.equal(false);
+    expect(clock.countTimers()).to.equal(0);
+  });
+
   it('does not turn short expiries into a tight refresh loop', async () => {
     adapter.requestClient.resolves({ data: { ...tokens, expires_in: 120 } });
     await start({});
@@ -409,5 +440,225 @@ describe('Fleet OAuth session', () => {
     await adapter.onReady();
     expect(grants()).to.deep.equal(['authorization_code']);
     expectSafeLogs();
+  });
+});
+
+describe('Fleet work across session expiry and unload', () => {
+  const vehicle = { id: 'A', vin: 'A', type: 'vehicle' };
+  const online = { data: { response: { state: 'online', result: true } } };
+  let adapter;
+  let clock;
+  let request;
+
+  beforeEach(async () => {
+    clock = createClock();
+    sinon.stub(Date, 'now').callsFake(() => clock.now);
+    request = sinon.stub().resolves(online);
+    adapter = createAdapter({ config: { ...login, intervalDrive: 2, excludeElementList: '' } });
+    Object.assign(adapter, {
+      setTimeout: clock.setTimeout,
+      clearTimeout: clock.clearTimeout,
+      setInterval: clock.setInterval,
+      clearInterval: clock.clearInterval,
+      requestClient: request,
+      idArray: [vehicle],
+      vin2id: { A: 'A' },
+      vehicleCommandProtocolRequired: { A: false },
+    });
+    adapter.json2iob.parse = sinon.spy();
+    await adapter.acceptSession({ access_token: tokens.access_token, expires_in: 60 });
+  });
+
+  afterEach(() => Date.now.restore());
+
+  function lock() {
+    return adapter.onStateChange('tesla-motors.0.A.remote.door_lock', { ack: false, val: true });
+  }
+
+  function pauseRequest(index) {
+    const sent = Promise.withResolvers();
+    const response = Promise.withResolvers();
+    request.onCall(index).callsFake(() => {
+      sent.resolve();
+      return response.promise;
+    });
+    return { sent: sent.promise, respond: response.resolve, fail: response.reject };
+  }
+
+  for (const mode of ['vehicle', 'telemetry', 'energy']) {
+    it(`stops the current ${mode} poll at the first access-only 401`, async () => {
+      if (mode === 'telemetry') adapter.config.telemetryEnabled = true;
+      if (mode === 'energy') adapter.idArray = [{ type: 'battery', id: 'site', energy_site_id: 1 }];
+      adapter.idArray.push({ type: 'vehicle', id: 'B', vin: 'B' });
+      request.rejects(failure(401));
+      await adapter.updateDevices(true);
+      await adapter.updateDevices(true);
+      expect(request.callCount).to.equal(1);
+      expect((await adapter.getStateAsync('info.connection')).val).to.equal(false);
+    });
+  }
+
+  it('does not use a previous status check to fetch vehicle data after expiry', async () => {
+    const status = pauseRequest(0);
+    const poll = adapter.updateDevices(true);
+    await status.sent;
+    await clock.tickAsync(60000);
+    status.respond(online);
+    await poll;
+    expect(request.callCount).to.equal(1);
+  });
+
+  it('does not dispatch a command when its status check returns 401', async () => {
+    request.onFirstCall().rejects(failure(401));
+    await lock();
+    expect(request.callCount).to.equal(1);
+    expect(clock.countTimers()).to.equal(0);
+  });
+
+  it('pauses requests on 401 until renewal without replaying the interrupted command', async () => {
+    adapter.session.refresh_token = tokens.refresh_token;
+    request.onFirstCall().rejects(failure(401));
+    request.onSecondCall().resolves({ data: { ...tokens, access_token: 'renewed' } });
+    await lock();
+    expect((await adapter.getStateAsync('info.connection')).val).to.equal(false);
+    await clock.tickAsync(29999);
+    await adapter.updateDrive('A');
+    expect(request.callCount).to.equal(1);
+    await clock.tickAsync(1);
+    expect(request.secondCall.args[0].url).to.include('/oauth2/v3/token');
+    await adapter.updateDrive('A');
+    expect(request.callCount).to.equal(3);
+    expect(request.lastCall.args[0].headers.Authorization).to.equal('Bearer renewed');
+  });
+
+  it('respects the access deadline while a temporary refresh error is backing off', async () => {
+    adapter.session.refresh_token = tokens.refresh_token;
+    request.onFirstCall().resolves({ data: { ...tokens, expires_in: 60 } });
+    request.onSecondCall().rejects(failure(429));
+    request.onThirdCall().resolves({ data: { ...tokens, access_token: 'renewed' } });
+    await adapter.refreshToken();
+    await clock.tickAsync(60000);
+    await lock();
+    expect(request.callCount).to.equal(2);
+    await clock.tickAsync(30000);
+    await adapter.updateDrive('A');
+    expect(request.callCount).to.equal(4);
+    expect(request.lastCall.args[0].headers.Authorization).to.equal('Bearer renewed');
+  });
+
+  for (const state of ['online', 'asleep']) {
+    it(`does not wake or command a vehicle when the ${state} response arrives after expiry`, async () => {
+      const status = pauseRequest(0);
+      const command = lock();
+      await status.sent;
+      await clock.tickAsync(60000);
+      status.respond({ data: { response: { state } } });
+      await command;
+      expect(request.callCount).to.equal(1);
+      expect(clock.countTimers()).to.equal(0);
+    });
+  }
+
+  it('rechecks access after preparing a direct command payload asynchronously', async () => {
+    const reading = Promise.withResolvers();
+    const value = Promise.withResolvers();
+    adapter.getStateAsync = () => {
+      reading.resolve();
+      return value.promise;
+    };
+    const command = adapter.sendCommand('A', 'set_temps', 'driver_temp', 20, false);
+    await reading.promise;
+    await clock.tickAsync(60000);
+    value.resolve({ val: 21, ack: true });
+    await command;
+    expect(request.callCount).to.equal(0);
+  });
+
+  it('does not create another follow-up when the command completes after unload', async () => {
+    const post = pauseRequest(1);
+    const command = lock();
+    await post.sent;
+    expect(request.secondCall.args[0].url).to.match(/\/command\/door_lock$/);
+    await adapter.onUnload(() => {});
+    post.respond(online);
+    await command;
+    expect(clock.countTimers()).to.equal(0);
+    await clock.tickAsync(5001);
+    await lock();
+    await adapter.updateDrive('A');
+    await adapter.updateDevices(true);
+    expect(request.callCount).to.equal(2);
+  });
+
+  it('does not start drive polling or charge history for a late vehicle data response', async () => {
+    const data = pauseRequest(1);
+    const poll = adapter.updateDevices(true);
+    await data.sent;
+    await adapter.onUnload(() => {});
+    data.respond({ data: { response: { drive_state: { shift_state: 'D' } } } });
+    await poll;
+    expect(clock.countTimers()).to.equal(0);
+    expect(request.callCount).to.equal(2);
+  });
+
+  it('cancels a pending wake retry and its command on unload', async () => {
+    request.resolves({ data: { response: { state: 'asleep' } } });
+    const command = lock();
+    await clock.tickAsync(1);
+    expect(request.secondCall.args[0].url).to.match(/\/wake_up$/);
+    await adapter.onUnload(() => {});
+    expect(clock.countTimers()).to.equal(0);
+    await clock.tickAsync(60000);
+    await command;
+    expect(request.callCount).to.equal(2);
+    expect(clock.countTimers()).to.equal(0);
+  });
+
+  it('stops a multi-vehicle telemetry lookup after expiry', async () => {
+    const proxy = sinon.stub().callsFake(async () => {
+      await clock.tickAsync(60000);
+      return { data: { response: {} } };
+    });
+    adapter.telemetryConfigurationManager.proxyClient = { request: proxy };
+    await adapter.telemetryConfigurationManager.refreshConfigurationStates(['A', 'B']);
+    expect(proxy.callCount).to.equal(1);
+  });
+
+  it('uses the renewed session for the next request of a running poll', async () => {
+    const status = pauseRequest(0);
+    const poll = adapter.updateDevices(true);
+    await status.sent;
+    adapter.session.refresh_token = tokens.refresh_token;
+    request.onSecondCall().resolves({ data: { ...tokens, access_token: 'renewed' } });
+    await adapter.refreshToken();
+    status.respond(online);
+    await poll;
+    expect(request.thirdCall.args[0].url).to.include('/vehicle_data?');
+    expect(request.thirdCall.args[0].headers.Authorization).to.equal('Bearer renewed');
+  });
+
+  it('does not invalidate a renewed session on a late 401 for the old token', async () => {
+    const status = pauseRequest(0);
+    const poll = adapter.updateDevices(true);
+    await status.sent;
+    adapter.session.refresh_token = tokens.refresh_token;
+    request.onSecondCall().resolves({ data: { ...tokens, access_token: 'renewed' } });
+    await adapter.refreshToken();
+    status.fail(failure(401));
+    await poll;
+    await clock.tickAsync(30000);
+    expect(request.callCount).to.equal(2);
+    await adapter.updateDrive('A');
+    expect(request.lastCall.args[0].headers.Authorization).to.equal('Bearer renewed');
+  });
+
+  it('still sends the command once and follows up after five seconds with a valid session', async () => {
+    await lock();
+    await clock.tickAsync(4999);
+    expect(request.callCount).to.equal(2);
+    await clock.tickAsync(1);
+    const urls = request.getCalls().map(({ args }) => new URL(args[0].url).pathname);
+    expect(urls.filter(url => url.includes('/command/'))).to.deep.equal(['/api/1/vehicles/A/command/door_lock']);
+    expect(urls.filter(url => url.endsWith('/vehicle_data'))).to.have.length(1);
   });
 });
