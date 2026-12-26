@@ -125,6 +125,60 @@ describe('Fleet Telemetry helper', () => {
     expect(writes[0].state.ts).to.be.a('number');
   });
 
+  it('keeps a return to zero while the previous telemetry write is still pending', async () => {
+    const id = 'VIN123.charge_state.charger_actual_current';
+    const started = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    const writes = [];
+    let stored = 0;
+    const manager = new FleetTelemetryManager({
+      getStateAsync: async () => ({ val: stored }),
+      setStateAsync: async (_id, state) => {
+        if (state.val === 10) {
+          started.resolve();
+          await release.promise;
+        }
+        stored = state.val;
+        writes.push(state);
+      },
+    });
+
+    const charging = manager.setStateIfChanged(id, 10);
+    await started.promise;
+    const stopped = manager.setStateIfChanged(id, 0);
+    const duplicate = manager.setStateIfChanged(id, 0);
+    release.resolve();
+
+    expect(await Promise.all([charging, stopped, duplicate])).to.deep.equal([true, true, false]);
+    expect(writes.map((state) => state.val)).to.deep.equal([10, 0]);
+    expect(writes[1].ts).to.be.greaterThan(writes[0].ts);
+    expect(stored).to.equal(0);
+  });
+
+  it('keeps other states independent and processes queued updates after a failed write', async () => {
+    const id = 'VIN123.drive_state.speed';
+    const blocked = Promise.withResolvers();
+    const writes = [];
+    const manager = new FleetTelemetryManager({
+      getStateAsync: async () => null,
+      setStateAsync: async (key, state) => {
+        if (state.val === 10) {
+          await blocked.promise;
+        }
+        writes.push([key, state.val]);
+      },
+    });
+
+    const failed = manager.setStateIfChanged(id, 10);
+    const next = manager.setStateIfChanged(id, 20);
+    await manager.setStateIfChanged('VIN456.drive_state.speed', 30);
+    expect(writes).to.deep.equal([['VIN456.drive_state.speed', 30]]);
+    blocked.reject(new Error('write failed'));
+    await expect(failed).to.be.rejectedWith('write failed');
+    expect(await next).to.equal(true);
+    expect(writes[1]).to.deep.equal([id, 20]);
+  });
+
   it('uses monotonic timestamps for rapid changed telemetry writes', async () => {
     const originalNow = Date.now;
     const writes = [];
