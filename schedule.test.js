@@ -4,6 +4,19 @@ const { expect } = require('chai');
 const { initializeSchedule, initializeRemote } = require('./lib/schedule');
 
 describe('Schedule discovery', () => {
+  it('migrates only legacy button roles of actual on/off switches', async () => {
+    const updates = [];
+    const adapter = {
+      setObjectNotExistsAsync: async () => {},
+      getObjectAsync: async id => ({ common: { role: id.endsWith('custom') ? 'state' : 'button' } }),
+      extendObjectAsync: async (...args) => updates.push(args),
+    };
+    for (const command of ['set_sentry_mode', 'custom']) {
+      await initializeRemote(adapter, `car.remote.${command}`, { command, role: 'switch' });
+    }
+    expect(updates).to.deep.equal([['car.remote.set_sentry_mode', { common: { role: 'switch' } }]]);
+  });
+
   it('skips a failed read without writing defaults or losing subsequent remotes', async () => {
     const warnings = [];
     const created = [];

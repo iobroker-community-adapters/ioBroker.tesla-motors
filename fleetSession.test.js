@@ -67,7 +67,7 @@ describe('Fleet OAuth session', () => {
     setupAdapter(sinon.stub().resolves({ data: { ...tokens } }));
   });
 
-  afterEach(() => Date.now.restore());
+  afterEach(() => sinon.restore());
 
   function setupAdapter(requestClient) {
     adapter = createAdapter({ config: { ...login } });
@@ -311,6 +311,52 @@ describe('Fleet OAuth session', () => {
     expect((await storedSession()).refresh_token).to.equal('private-late');
   });
 
+  it('budgets controller shutdown for the OAuth timeout plus persistence', async () => {
+    await start(tokens);
+    const request = Promise.withResolvers();
+    adapter.requestClient.onSecondCall().returns(request.promise);
+    const pending = adapter.refreshToken();
+    const finished = sinon.spy();
+    const stop = adapter.onUnload(finished);
+    const timeout = adapter.requestClient.secondCall.args[0].timeout;
+    const deadline = require('./io-package.json').common.stopTimeout || 500;
+    await clock.tickAsync(timeout - 1);
+    expect(finished.callCount).to.equal(0);
+    request.resolve({ data: { ...tokens, refresh_token: 'private-shutdown' } });
+    await Promise.all([pending, stop]);
+    expect((await storedSession()).refresh_token).to.equal('private-shutdown');
+    expect(finished.callCount).to.equal(1);
+    expect(deadline).to.be.greaterThan(timeout + 1000);
+  });
+
+  for (const persistent of [false, true]) {
+    it(`retries a failed session write without another OAuth request (${persistent ? 'persistent' : 'temporary'})`, async () => {
+      await start(tokens);
+      adapter.requestClient.onSecondCall().resolves({ data: { ...tokens, refresh_token: 'private-rotated' } });
+      const save = adapter.setStateAsync;
+      let writes = 0;
+      adapter.setStateAsync = async (...args) => {
+        if (args[0] === 'info.fleetSession' && (++writes === 1 || persistent)) throw new Error('private-storage');
+        return save(...args);
+      };
+      expect(await adapter.refreshToken()).to.equal(!persistent);
+      expect(writes).to.equal(2);
+      expect(adapter.canUseFleet()).to.equal(!persistent);
+      if (persistent) {
+        await adapter.updateDrive('A');
+        await adapter.refreshToken();
+        await clock.tickAsync(180000);
+        expect((await adapter.getStateAsync('info.connection')).val).to.equal(false);
+        expect(clock.countTimers()).to.equal(0);
+        adapter.setStateAsync = save;
+        await adapter.onUnload(() => {});
+      }
+      expect((await storedSession()).refresh_token).to.equal('private-rotated');
+      expect(grants()).to.deep.equal(['refresh_token', 'refresh_token']);
+      expectSafeLogs();
+    });
+  }
+
   it('does not start regular or location polling if unload interrupts the first poll', async () => {
     const poll = Promise.withResolvers();
     const started = Promise.withResolvers();
@@ -385,6 +431,64 @@ describe('Fleet OAuth session', () => {
     expect((await adapter.getStateAsync('info.connection')).val).to.equal(false);
     expect((await storedSession()).refresh_token).to.equal(tokens.refresh_token);
     expect(clock.countTimers()).to.equal(0);
+    expectSafeLogs();
+  });
+
+  it('does not start an empty poll loop when rediscovery fails with HTTP 503 after renewal', async () => {
+    delete adapter.getDeviceList;
+    adapter.requestClient.onSecondCall().rejects(failure(401));
+    adapter.requestClient.onCall(3).rejects(failure(503));
+    await start({});
+    await clock.tickAsync(600000);
+    expect(grants()).to.deep.equal(['authorization_code', null, 'refresh_token', null]);
+    expect(adapter.updateDevices.callCount).to.equal(0);
+    expect((await adapter.getStateAsync('info.connection')).val).to.equal(false);
+    expect(clock.countTimers()).to.equal(0);
+    expectSafeLogs();
+  });
+
+  it('retries a transient product lookup only after Retry-After, without a new grant', async () => {
+    delete adapter.getDeviceList;
+    const error = failure(503);
+    error.response.headers = { 'retry-after': '90' };
+    adapter.requestClient.onSecondCall().rejects(error);
+    adapter.requestClient.onThirdCall().resolves({ data: { response: [] } });
+    await start({});
+    await clock.tickAsync(89999);
+    expect(adapter.updateDevices.callCount).to.equal(0);
+    expect((await adapter.getStateAsync('info.connection')).val).to.equal(false);
+    await clock.tickAsync(1);
+    expect(grants()).to.deep.equal(['authorization_code', null, null]);
+    expect(adapter.updateDevices.callCount).to.equal(1);
+    expect((await adapter.getStateAsync('info.connection')).val).to.equal(true);
+    expectSafeLogs();
+  });
+
+  it('waits out a rotation spanning expiry before retrying a late discovery 401', async () => {
+    delete adapter.getDeviceList;
+    adapter.delObjectAsync = sinon.stub().resolves();
+    const sent = Promise.withResolvers();
+    const products = Promise.withResolvers();
+    adapter.requestClient.onFirstCall().resolves({ data: { ...tokens, expires_in: 60 } });
+    adapter.requestClient.onSecondCall().callsFake(() => {
+      sent.resolve();
+      return products.promise;
+    });
+    adapter.requestClient.onThirdCall().resolves({ data: { ...tokens, access_token: 'renewed' } });
+    adapter.requestClient.onCall(3).resolves({ data: { response: [{ id: 12, energy_site_id: 44, resource_type: 'battery' }] } });
+    const ready = start({});
+    await sent.promise;
+    const { writing, release } = pauseSessionWrite(adapter);
+    const renewal = adapter.refreshToken();
+    await writing;
+    products.reject(failure(401));
+    await clock.tickAsync(61000);
+    release();
+    await Promise.all([ready, renewal]);
+    expect(grants()).to.deep.equal(['authorization_code', null, 'refresh_token', null]);
+    expect(adapter.idArray).to.deep.equal([{ id: '12', energy_site_id: 44, type: 'battery' }]);
+    expect(adapter.updateDevices.callCount).to.equal(1);
+    expect((await adapter.getStateAsync('info.connection')).val).to.equal(true);
     expectSafeLogs();
   });
 
@@ -542,7 +646,7 @@ describe('Fleet work across session expiry and unload', () => {
     await adapter.acceptSession({ access_token: tokens.access_token, expires_in: 60 });
   });
 
-  afterEach(() => Date.now.restore());
+  afterEach(() => sinon.restore());
 
   function lock() {
     return adapter.onStateChange('tesla-motors.0.A.remote.door_lock', { ack: false, val: true });
@@ -568,6 +672,67 @@ describe('Fleet work across session expiry and unload', () => {
       await adapter.updateDevices(true);
       expect(request.callCount).to.equal(1);
       expect((await adapter.getStateAsync('info.connection')).val).to.equal(false);
+    });
+  }
+
+  for (const rejected of ['vehicle', 'energy', 'wake-up', 'vehicle_data']) {
+    it(`bounds repeated ${rejected} 401s without starving healthy products`, async () => {
+      adapter.session.refresh_token = tokens.refresh_token;
+      const site = { type: 'battery', id: 'site', energy_site_id: 12 };
+      adapter.idArray = rejected === 'energy' ? [site, vehicle] : [vehicle, site];
+      let grants = 0;
+      let failures = 0;
+      let healthy = 0;
+      let recovered = false;
+      request.callsFake(async ({ url }) => {
+        if (url.endsWith('/token')) return { data: { ...tokens, access_token: `renewed-${++grants}` } };
+        if (url.includes('/vehicles/') === (rejected !== 'energy')) {
+          if (rejected === 'wake-up' && url.endsWith('/vehicles/A')) return { data: { response: { state: 'asleep' } } };
+          if (rejected === 'vehicle_data' && url.endsWith('/vehicles/A')) return online;
+          if (!recovered) {
+            failures++;
+            throw failure(401);
+          }
+        } else healthy++;
+        return online;
+      });
+      await adapter.updateDevices(true);
+      expect(healthy).to.equal(0);
+      for (let round = 0; round < 10; round++) {
+        await clock.tickAsync(60000);
+        await adapter.updateDevices(true);
+      }
+      expect(healthy).to.be.at.least(9);
+      expect(failures).to.equal(2);
+      expect(grants).to.equal(2);
+      recovered = true;
+      await clock.tickAsync(15 * 60000);
+      request.resetHistory();
+      await adapter.updateDevices(true);
+      const urls = request.getCalls().map(({ args }) => args[0].url);
+      expect(urls.some(url => url.endsWith('/vehicles/A'))).to.equal(true);
+      expect(urls.some(url => url.endsWith('/energy_sites/12/site_info'))).to.equal(true);
+    });
+  }
+
+  for (const operation of ['drive', 'energy', 'products', 'charge history']) {
+    it(`discards late ${operation} data after unload`, async () => {
+      const response = pauseRequest(0);
+      const pending = {
+        drive: () => adapter.updateDrive('A'),
+        energy: () => adapter.updateEnergyDevice({ id: 'B', energy_site_id: 12 }, [{ path: '', url: 'https://example.invalid' }]),
+        products: () => adapter.getDeviceList(),
+        'charge history': () => adapter.updateVehicleChargeHistory('A'),
+      }[operation]();
+      await response.sent;
+      await adapter.onUnload(() => {});
+      adapter.setStateAsync = sinon.spy();
+      const product = { id: 12, energy_site_id: 12, resource_type: 'battery' };
+      response.respond({ data: { response: operation === 'products' ? [product] : { total_charged: { value: 1 } } } });
+      await pending;
+      expect(adapter.json2iob.parse.callCount).to.equal(0);
+      expect(adapter.setStateAsync.callCount).to.equal(0);
+      expect(adapter.idArray).to.deep.equal([vehicle]);
     });
   }
 
@@ -769,6 +934,20 @@ describe('Fleet work across session expiry and unload', () => {
     expect(proxy.callCount).to.equal(1);
     await adapter.updateDrive('A');
     expect(request.callCount).to.equal(1);
+  });
+
+  it('does not publish an old telemetry admin error after a session gap', async () => {
+    const response = Promise.withResolvers();
+    adapter.telemetryConfigurationManager.handleAdminCommand = () => response.promise;
+    adapter.sendTo = sinon.spy();
+    const command = adapter.onMessage({ command: 'configureFleetTelemetry', message: {} });
+    await clock.tickAsync(60000);
+    await adapter.acceptSession({ ...tokens });
+    adapter.setStateAsync = sinon.spy();
+    response.reject(new Error('previous operation failed'));
+    await command;
+    expect(adapter.setStateAsync.callCount).to.equal(0);
+    expect(adapter.sendTo.firstCall.args[2].ok).to.equal(false);
   });
 
   it('uses the renewed session for the next request of a running poll', async () => {

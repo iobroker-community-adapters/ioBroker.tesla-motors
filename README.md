@@ -59,6 +59,13 @@ If the code exchange fails or Tesla rejects the refresh token, follow the reset
 steps below before using a new Auth Link. Temporary refresh failures (including
 HTTP 429) are retried without reusing the Code URL.
 
+If a product still returns HTTP 401 after renewal, the adapter prioritizes
+other products and pauses scheduled requests for the affected one for 15 minutes.
+On shutdown, ioBroker allows up to 35 seconds for an in-flight OAuth request
+and its state write. If the adapter cannot save a renewed session even after
+retrying the write, it pauses Fleet access. Check ioBroker state storage before
+restarting the adapter.
+
 #### Re-authorize after changing Tesla scopes
 
 If you add or change scopes in the Tesla Developer App later, the existing
@@ -88,9 +95,9 @@ The Virtual Key is required to send commands to your vehicle (lock/unlock, clima
 Remote commands are available under `tesla-motors.0.<VIN>.remote`.
 
 `force_update` refreshes only the selected vehicle. The same request includes
-location data when permitted and not excluded. After a command, the adapter
-refreshes only the affected vehicle or energy site. Dedicated location polls
-skip energy sites and wall connectors.
+location data when permitted and not excluded. After a successful command, the
+adapter refreshes only the affected vehicle or energy site. Dedicated location
+polls skip energy sites and wall connectors.
 
 Supported commands include:
 
@@ -161,8 +168,8 @@ leaves existing values untouched.
 
 Check `info.telemetryLastChargeHistorySync` in either polling mode for the
 latest result (`success`, `empty`, `failed` or `skipped`). The adapter requests
-history at most once per hour per vehicle and respects `charge_history` in the
-exclude list.
+history at most once per hour per vehicle during an adapter run and respects
+`charge_history` in the exclude list.
 
 ### Optional Fleet Telemetry mode (MQTT bridge)
 
@@ -340,6 +347,9 @@ Diagnostic states are available under `tesla-motors.0.info.*`:
 - (copilot) Adapter requires node.js >= 22.19.0 now
 - (ChrMaass) Avoid empty or overlapping Fleet token refreshes and keep the session on temporary errors. Never retry a used Code URL or log OAuth credentials.
 - (ChrMaass) Stop pending Fleet polls, wake-ups and command follow-ups when the session expires or the adapter shuts down.
+- (ChrMaass) Keep healthy products polling when another product repeatedly rejects access. Scope energy commands and follow-ups to the discovered site.
+- (ChrMaass) Preserve charging schedules, separate climate setpoints and charge history aggregates. Validate remote inputs and report rejected commands accurately.
+- (ChrMaass) Process MQTT changes in arrival order and handle missing energy readings and numeric product exclusions.
 
 ### 3.2.2 (2026-07-27)
 

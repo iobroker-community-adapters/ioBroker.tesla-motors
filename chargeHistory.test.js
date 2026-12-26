@@ -100,6 +100,7 @@ describe('Charge history sync', () => {
     null,
     { charging_history_graph: { points: [1] }, gas_savings: { card: {} } },
     { total_charged: { value: null } },
+    { total_charged: { unit: 'kWh', value: null } },
     { energy_cost_breakdown: { items: [] } },
   ]) {
     it(`does not parse or report success for empty history: ${JSON.stringify(response)}`, async () => {
@@ -225,13 +226,16 @@ describe('Charge history sync', () => {
     expect(requests[1]).to.match(/\/VIN2\/charge_history$/);
   });
 
-  it('rejects malformed JSON without exposing its contents in diagnostics', async () => {
-    const { adapter, states } = createHistoryAdapter('not-json');
-    adapter.config.telemetryEnabled = true;
-    await adapter.updateVehicleChargeHistory('VIN1');
+  for (const response of ['not-json', { error: 'unavailable' }]) {
+    it(`rejects ${typeof response === 'string' ? 'malformed JSON' : 'Fleet errors'} without exposing the response`, async () => {
+      const { adapter, states } = createHistoryAdapter(response);
+      adapter.config.telemetryEnabled = true;
+      await adapter.updateVehicleChargeHistory('VIN1');
 
-    expect(JSON.parse(states.get(diagnostic)).status).to.equal('failed');
-    expect(states.get(diagnostic)).not.to.include('not-json');
-    expect(states.has('VIN1.charge_history')).to.equal(false);
-  });
+      expect(JSON.parse(states.get(diagnostic)).status).to.equal('failed');
+      expect(states.get(diagnostic)).not.to.include('not-json');
+      expect(states.get(diagnostic)).not.to.include('unavailable');
+      expect([...states.keys()]).to.deep.equal([diagnostic]);
+    });
+  }
 });

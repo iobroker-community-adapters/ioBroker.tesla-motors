@@ -114,6 +114,7 @@
     "loglevel": "info",
     "tier": 2,
     "mode": "daemon",
+    "stopTimeout": 35000,
     "type": "vehicle",
     "compact": true,
     "messagebox": true,

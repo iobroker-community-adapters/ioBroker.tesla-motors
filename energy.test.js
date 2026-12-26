@@ -21,17 +21,19 @@ describe('energy products', () => {
     expect(isExcluded('VIN, 2345', 234)).to.equal(false);
   });
 
-  it('registers included numeric products with string IDs in ioBroker', async () => {
+  it('registers numeric products as strings and respects exact id_s exclusions beyond Number precision', async () => {
     const adapter = createOfflineAdapter();
     adapter.session.access_token = 'offline-test';
     adapter.accessTokenExpiresAt = Infinity;
     const products = [
       { id: 2345, energy_site_id: 1, resource_type: 'battery' },
       { id: 234, energy_site_id: 2, resource_type: 'battery' },
+      { id: Number('9007199254740993'), id_s: '9007199254740993', energy_site_id: 3, resource_type: 'battery' },
+      { id: Number('9007199254740995'), id_s: '9007199254740995', energy_site_id: 4, resource_type: 'battery' },
     ];
     const devices = [];
     const parsed = [];
-    adapter.config = { excludeDeviceList: '2345' };
+    adapter.config = { excludeDeviceList: '2345,9007199254740993' };
     adapter.requestClient = async () => ({ data: { response: products } });
     adapter.log = { debug: () => {}, info: () => {}, error: () => {} };
     adapter.delObjectAsync = async () => {};
@@ -42,9 +44,12 @@ describe('energy products', () => {
 
     await adapter.getDeviceList({ throwOnError: true });
 
-    expect(devices).to.deep.equal(['234']);
-    expect(parsed).to.deep.equal(['234']);
-    expect(adapter.idArray).to.deep.equal([{ id: '234', energy_site_id: 2, type: 'battery' }]);
+    expect(devices).to.deep.equal(['234', '9007199254740995']);
+    expect(parsed).to.deep.equal(devices);
+    expect(adapter.idArray).to.deep.equal([
+      { id: '234', energy_site_id: 2, type: 'battery' },
+      { id: '9007199254740995', energy_site_id: 4, type: 'battery' },
+    ]);
   });
 
   it('keeps annual state indices chronological but daily groups in API order', () => {

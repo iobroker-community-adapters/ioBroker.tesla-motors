@@ -51,7 +51,7 @@ describe('Fleet API polling', () => {
     adapter.setState = sinon.spy();
     adapter.setStateAsync = sinon.stub().resolves();
     adapter.checkWaitForSleepState = async () => false;
-    adapter.sendCommand = sinon.stub().resolves();
+    adapter.sendCommand = sinon.stub().resolves({ result: true });
     adapter.wakeUpVehicle = sinon.stub().resolves('online');
     requests = [];
     states = { A: 'online', B: 'asleep' };
@@ -137,6 +137,41 @@ describe('Fleet API polling', () => {
     await remote('site', 'operation-backup');
     requests.length = 0;
     await adapter.onUnload(() => {});
+    await clock.tickAsync(5000);
+    expect(requests).to.be.empty;
+  });
+
+  for (const cachedSite of [null, { val: 34 }]) {
+    it(`uses the discovered site for both POST and follow-up with ${cachedSite ? 'stale' : 'missing'} state`, async () => {
+      delete adapter.sendCommand;
+      adapter.getStateAsync = async () => cachedSite;
+      await remote('site', 'operation-backup');
+      expect(paths()).to.deep.equal(['energy_sites/12/operation']);
+      await clock.tickAsync(5000);
+      expect(paths()).to.include('energy_sites/12/site_info');
+      expect(paths().every(path => path.startsWith('energy_sites/12/'))).to.equal(true);
+    });
+  }
+
+  it('does not send an energy command without a discovered site or follow a remapped site', async () => {
+    const index = adapter.idArray.findIndex(product => product.id === 'battery-id');
+    const site = adapter.idArray[index];
+    adapter.idArray[index] = { ...site, energy_site_id: null };
+    await remote('site', 'operation-backup');
+    expect(adapter.sendCommand).not.to.have.been.called;
+    adapter.idArray[index] = site;
+    await remote('site', 'operation-backup');
+    adapter.idArray[index] = { ...site, energy_site_id: 99 };
+    await clock.tickAsync(5000);
+    expect(requests).to.be.empty;
+  });
+
+  it('does not schedule a paid follow-up for a rejected or unprepared command', async () => {
+    adapter.sendCommand.onFirstCall().resolves(null);
+    adapter.sendCommand.onSecondCall().resolves({ result: false });
+    await remote('A', 'door_lock');
+    await remote('site', 'operation-backup');
+    requests.length = 0;
     await clock.tickAsync(5000);
     expect(requests).to.be.empty;
   });
@@ -255,6 +290,28 @@ describe('Fleet API polling', () => {
       await clock.tickAsync(3000);
       expect(adapter.requestClient).to.have.been.calledOnce;
     });
+
+    for (const stale of ['Park', 'HTTP 408']) {
+      it(`ignores a late ${stale} from the previous drive interval`, async () => {
+        await normalPoll();
+        const response = Promise.withResolvers();
+        const request = adapter.requestClient;
+        adapter.requestClient = () => response.promise;
+        const old = adapter.updateDrive('A');
+        adapter.requestClient = request;
+        vehicleData.A.drive_state.shift_state = 'P';
+        await normalPoll();
+        vehicleData.A.drive_state.shift_state = 'D';
+        await normalPoll();
+        adapter.json2iob.parse.resetHistory();
+        if (stale === 'Park') response.resolve({ data: { response: { drive_state: { shift_state: 'P' } } } });
+        else response.reject({ response: { status: 408 } });
+        await old;
+        expect(adapter.json2iob.parse).not.to.have.been.called;
+        await clock.tickAsync(1000);
+        expect(paths()).to.deep.equal(['vehicles/A/vehicle_data']);
+      });
+    }
 
     it('keeps one timer across normal polls and location responses without gear information', async () => {
       await normalPoll();
