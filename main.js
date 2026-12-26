@@ -29,6 +29,29 @@ const FLEET_AUTH_URL = 'https://fleet-auth.prd.vn.cloud.tesla.com';
 // Vehicle data endpoints to request (like HA coordinator.py:40-47)
 const VEHICLE_ENDPOINTS = ['charge_state', 'climate_state', 'drive_state', 'vehicle_state', 'vehicle_config'];
 
+// Keep object creation and input handling in sync. Existing installations may
+// still have some on/off controls stored with the old "button" role.
+const VEHICLE_BUTTONS = [
+  'force_update', 'wake_up', 'honk_horn', 'flash_lights', 'remote_start_drive', 'trigger_homelink',
+  'door_unlock', 'door_lock', 'actuate_trunk-rear', 'actuate_trunk-front', 'window_control-vent',
+  'window_control-close', 'sun_roof_control-vent', 'sun_roof_control-close', 'charge_port_door_open',
+  'charge_port_door_close', 'charge_start', 'charge_stop', 'charge_standard', 'charge_max_range',
+  'auto_conditioning_start', 'auto_conditioning_stop', 'media_toggle_playback', 'media_next_track',
+  'media_prev_track', 'media_volume_up', 'media_volume_down',
+];
+const ENERGY_BUTTONS = ['operation-self_consumption', 'operation-backup'];
+const VEHICLE_SWITCHES = [
+  { command: 'set_sentry_mode' },
+  { command: 'set_bioweapon_mode' },
+  { command: 'set_preconditioning_max' },
+  { command: 'remote_steering_wheel_heater_request' },
+  { command: 'remote_auto_seat_climate_request-0', name: 'Auto seat climate front left (requires active climate)' },
+  { command: 'remote_auto_seat_climate_request-1', name: 'Auto seat climate front right (requires active climate)' },
+];
+// Dispatch uses the command before the '-' suffix, even for older state IDs.
+const BUTTON_COMMANDS = new Set([...VEHICLE_BUTTONS, ...ENERGY_BUTTONS].map((name) => name.split('-')[0]));
+const SWITCH_COMMANDS = new Set(VEHICLE_SWITCHES.map(({ command }) => command.split('-')[0]));
+
 class Teslamotors extends utils.Adapter {
   /**
    * @param {Partial<utils.AdapterOptions>} [options={}]
@@ -654,32 +677,13 @@ class Teslamotors extends utils.Adapter {
             native: {},
           });
 
+          /** @type {Array<{command: string, name?: string, type?: string, role?: string}>} */
           let remoteArray = [
-            { command: 'force_update' },
-            { command: 'wake_up' },
-            { command: 'honk_horn' },
-            { command: 'flash_lights' },
-            { command: 'remote_start_drive' },
-            { command: 'trigger_homelink' },
-            { command: 'set_sentry_mode' },
-            { command: 'door_unlock' },
-            { command: 'door_lock' },
-            { command: 'actuate_trunk-rear' },
-            { command: 'actuate_trunk-front' },
-            { command: 'window_control-vent' },
-            { command: 'window_control-close' },
-            { command: 'sun_roof_control-vent' },
-            { command: 'sun_roof_control-close' },
-            { command: 'charge_port_door_open' },
-            { command: 'charge_port_door_close' },
-            { command: 'charge_start' },
-            { command: 'charge_stop' },
-            { command: 'charge_standard' },
-            { command: 'charge_max_range' },
+            ...VEHICLE_BUTTONS.map((command) => ({ command })),
+            ...VEHICLE_SWITCHES.map((remote) => ({ ...remote, role: 'switch' })),
             { command: 'set_charge_limit', type: 'number', role: 'level' },
             { command: 'set_temps-driver_temp', type: 'number', role: 'level' },
             { command: 'set_temps-passenger_temp', type: 'number', role: 'level' },
-            { command: 'set_bioweapon_mode' },
             {
               command: 'set_scheduled_charging',
               name: 'Number of minutes from midnight in intervals of 15',
@@ -694,35 +698,13 @@ class Teslamotors extends utils.Adapter {
             { command: 'remote_seat_heater_request-3', type: 'number', role: 'level' },
             { command: 'remote_seat_heater_request-4', type: 'number', role: 'level' },
             { command: 'remote_seat_heater_request-5', type: 'number', role: 'level' },
-            {
-              command: 'remote_auto_seat_climate_request-0',
-              name: 'Auto seat climate front left (requires active climate)',
-              type: 'boolean',
-              role: 'switch',
-            },
-            {
-              command: 'remote_auto_seat_climate_request-1',
-              name: 'Auto seat climate front right (requires active climate)',
-              type: 'boolean',
-              role: 'switch',
-            },
             { command: 'schedule_software_update-offset_sec', type: 'number', role: 'level' },
-            { command: 'auto_conditioning_start' },
-            { command: 'auto_conditioning_stop' },
-            { command: 'media_toggle_playback' },
-            { command: 'media_next_track' },
-            { command: 'media_prev_track' },
-            { command: 'media_volume_up' },
-            { command: 'media_volume_down' },
-            { command: 'set_preconditioning_max' },
             { command: 'share', type: 'string', role: 'text' },
-            { command: 'remote_steering_wheel_heater_request' },
           ];
           if (!device.vehicle_id) {
             remoteArray = [
               { command: 'backup-backup_reserve_percent', type: 'number', role: 'level' },
-              { command: 'operation-self_consumption' },
-              { command: 'operation-backup' },
+              ...ENERGY_BUTTONS.map((command) => ({ command })),
               {
                 command: 'off_grid_vehicle_charging_reserve-off_grid_vehicle_charging_reserve_percent',
                 type: 'number',
@@ -1849,9 +1831,9 @@ class Teslamotors extends utils.Adapter {
       case 'charge_max_range':
         return signer.chargeMaxRange();
       case 'set_charge_limit':
-        return signer.setChargeLimit(parseInt(value) || 80);
+        return signer.setChargeLimit(value);
       case 'set_charging_amps':
-        return signer.setChargingAmps(parseInt(value) || 32);
+        return signer.setChargingAmps(value);
       case 'charge_port_door_open':
         return signer.chargePortDoorOpen();
       case 'charge_port_door_close':
@@ -2175,16 +2157,35 @@ class Teslamotors extends utils.Adapter {
   async onStateChange(id, state) {
     if (state) {
       if (!state.ack) {
-        if (id.indexOf('.remote.') === -1) {
+        const [, , vin, channel, remote, ...rest] = id.split('.');
+        if (channel !== 'remote' || !remote || rest.length) {
           this.log.warn('No remote command');
           return;
         }
-        const vin = id.split('.')[2];
+        const [command, action] = remote.split('-');
+        if (BUTTON_COMMANDS.has(command) && state.val !== true) {
+          return;
+        }
+        if (SWITCH_COMMANDS.has(command) && typeof state.val !== 'boolean') {
+          this.log.warn(`Ignoring non-boolean value for ${remote}`);
+          return;
+        }
+        if (command === 'set_charging_amps' || command === 'set_charge_limit') {
+          // Both transports must receive the requested integer, never a fallback
+          // or a value truncated by protobuf's signed int32 field.
+          if (typeof state.val === 'string' && /^\d+$/.test(state.val.trim())) {
+            state = { ...state, val: Number(state.val) };
+          }
+          const value = state.val;
+          const max = command === 'set_charge_limit' ? 100 : 0x7fffffff;
+          if (typeof value !== 'number' || !Number.isInteger(value) || value <= 0 || value > max) {
+            const unit = command === 'set_charge_limit' ? 'up to 100%' : 'in amps';
+            this.log.warn(`Ignoring invalid ${command} value; expected a positive integer ${unit}`);
+            return;
+          }
+        }
         let productId = this.vin2id[vin];
 
-        let command = id.split('.')[4];
-        const action = command.split('-')[1];
-        command = command.split('-')[0];
         if (command === 'force_update') {
           this.updateDevices(true);
           this.updateDevices(true, true);
