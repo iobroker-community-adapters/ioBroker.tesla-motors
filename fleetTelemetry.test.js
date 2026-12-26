@@ -151,6 +151,52 @@ describe('Fleet Telemetry helper', () => {
     expect(writes).to.deep.equal([{ id, value: '{"value":1}' }, { id, value: '{"value":2}' }]);
   });
 
+  it('deduplicates adjacent queued MQTT values even if the state cannot be read back', async () => {
+    const { manager, states, writes, started, release } = createTelemetryReceiver();
+    for (const key of currentIds) states.set(key, { val: 0 });
+    const id = 'VIN123.charge_state.charger_actual_current';
+    const write = manager.adapter.setStateAsync;
+    manager.adapter.setStateAsync = async (key, state) => {
+      if (key === id && state.val === 10) {
+        started.resolve();
+        await release.promise;
+      }
+      await write(key, state);
+    };
+    manager.adapter.log = { debug: () => {} };
+    let reads = 0;
+    manager.adapter.getStateAsync = async (key) => {
+      if (key === id && ++reads === 2) throw new Error('state temporarily unavailable');
+      return states.get(key);
+    };
+
+    const send = (value) => manager.handleMessage('tesla', 'tesla/VIN123/v/ChargeAmps', Buffer.from(value));
+    const first = send('10');
+    await started.promise;
+    const duplicate = send('10');
+    release.resolve();
+    await Promise.all([first, duplicate]);
+    await send('0');
+
+    expect(writes.filter((write) => write.id === id).map((write) => write.value)).to.deep.equal([10, 0]);
+  });
+
+  it('retries an identical queued value if the preceding write failed', async () => {
+    let attempts = 0;
+    const manager = new FleetTelemetryManager({
+      getStateAsync: async () => ({ val: 0 }),
+      setStateAsync: async () => {
+        if (++attempts === 1) throw new Error('write failed');
+      },
+    });
+    const first = manager.setStateIfChanged('VIN123.drive_state.speed', 10);
+    const retry = manager.setStateIfChanged('VIN123.drive_state.speed', 10);
+
+    await expect(first).to.be.rejectedWith('write failed');
+    expect(await retry).to.equal(true);
+    expect(attempts).to.equal(2);
+  });
+
   it('keeps raw, connectivity and error state mappings and skips invalid MQTT metrics', async () => {
     const { manager, writes } = createTelemetryReceiver();
     for (const [suffix, payload] of [
