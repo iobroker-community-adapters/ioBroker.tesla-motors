@@ -43,6 +43,20 @@ const failure = (status) => ({
   response: { status, data: { error: 'invalid_grant', error_description: 'private-response' } },
 });
 
+function pauseSessionWrite(adapter) {
+  const writing = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const save = adapter.setStateAsync;
+  adapter.setStateAsync = async (...args) => {
+    if (args[0] === 'info.fleetSession') {
+      writing.resolve();
+      await release.promise;
+    }
+    return save(...args);
+  };
+  return { writing: writing.promise, release: release.resolve };
+}
+
 describe('Fleet OAuth session', () => {
   let adapter;
   let clock;
@@ -76,20 +90,6 @@ describe('Fleet OAuth session', () => {
 
   async function storedSession() {
     return JSON.parse((await adapter.getStateAsync('info.fleetSession')).val);
-  }
-
-  function pauseSessionWrite() {
-    const writing = Promise.withResolvers();
-    const release = Promise.withResolvers();
-    const save = adapter.setStateAsync;
-    adapter.setStateAsync = async (...args) => {
-      if (args[0] === 'info.fleetSession') {
-        writing.resolve();
-        await release.promise;
-      }
-      return save(...args);
-    };
-    return { writing: writing.promise, release: release.resolve };
   }
 
   async function restart() {
@@ -154,7 +154,7 @@ describe('Fleet OAuth session', () => {
   });
 
   it('releases the Code URL if shutdown interrupts the reservation before sending it', async () => {
-    const { writing, release } = pauseSessionWrite();
+    const { writing, release } = pauseSessionWrite(adapter);
     const ready = adapter.onReady();
     await writing;
     const unloading = adapter.onUnload(() => {});
@@ -173,7 +173,7 @@ describe('Fleet OAuth session', () => {
     });
     const ready = start({});
     await sent.promise;
-    const { writing, release } = pauseSessionWrite();
+    const { writing, release } = pauseSessionWrite(adapter);
     const finished = sinon.spy();
     const unloading = adapter.onUnload(finished);
     await clock.tickAsync(1);
@@ -285,7 +285,7 @@ describe('Fleet OAuth session', () => {
 
   it('keeps the refresh locked while the rotated token is being saved', async () => {
     await start(tokens);
-    const { writing, release } = pauseSessionWrite();
+    const { writing, release } = pauseSessionWrite(adapter);
     const first = adapter.refreshToken();
     await writing;
     const second = adapter.refreshToken();
@@ -329,7 +329,7 @@ describe('Fleet OAuth session', () => {
   });
 
   it('does not accept an access-only token that expires while being saved', async () => {
-    const { writing, release } = pauseSessionWrite();
+    const { writing, release } = pauseSessionWrite(adapter);
     const accepting = adapter.acceptSession({ access_token: tokens.access_token, expires_in: 60 });
     await writing;
     await clock.tickAsync(60000);
@@ -337,6 +337,38 @@ describe('Fleet OAuth session', () => {
     expect(await accepting).to.equal(false);
     expect((await adapter.getStateAsync('info.connection')).val).to.equal(false);
     expect(clock.countTimers()).to.equal(0);
+  });
+
+  it('initializes once after renewing a first token that expired during storage', async () => {
+    adapter.requestClient.onFirstCall().resolves({ data: { ...tokens, expires_in: 60 } });
+    await adapter.setStateAsync('info.fleetSession', JSON.stringify(tokens), true);
+    const { writing, release } = pauseSessionWrite(adapter);
+    const ready = adapter.onReady();
+    await writing;
+    await clock.tickAsync(61000);
+    release();
+    await ready;
+    expect(adapter.getDeviceList.callCount).to.equal(0);
+    expect((await adapter.getStateAsync('info.connection')).val).to.equal(false);
+    await clock.tickAsync(10000);
+    expect(grants()).to.deep.equal(['refresh_token', 'refresh_token']);
+    expect(adapter.getDeviceList.callCount).to.equal(1);
+    expect(adapter.updateDevices.callCount).to.equal(1);
+    await clock.tickAsync(180000);
+    expect(adapter.updateDevices.callCount).to.equal(2);
+  });
+
+  it('resumes initial product discovery after a renewable 401, even with polling disabled', async () => {
+    delete adapter.getDeviceList;
+    adapter.config.intervalNormal = 0;
+    adapter.requestClient.onSecondCall().rejects(failure(401));
+    adapter.requestClient.onCall(3).resolves({ data: { response: [] } });
+    await start({});
+    await clock.tickAsync(30000);
+    const urls = adapter.requestClient.getCalls().map(({ args }) => new URL(args[0].url).pathname);
+    expect(urls).to.deep.equal(['/oauth2/v3/token', '/api/1/products', '/oauth2/v3/token', '/api/1/products']);
+    expect(adapter.updateDevices.callCount).to.equal(0);
+    expect((await adapter.getStateAsync('info.connection')).val).to.equal(true);
   });
 
   it('does not turn short expiries into a tight refresh loop', async () => {
@@ -546,6 +578,71 @@ describe('Fleet work across session expiry and unload', () => {
     expect(request.lastCall.args[0].headers.Authorization).to.equal('Bearer renewed');
   });
 
+  it('does not continue a pre-expiry command after a gap in access and a successful retry', async () => {
+    adapter.session.refresh_token = tokens.refresh_token;
+    request.onFirstCall().resolves({ data: { ...tokens, expires_in: 119 } });
+    request.onSecondCall().rejects(failure(429));
+    const status = pauseRequest(2);
+    request.onCall(3).resolves({ data: { ...tokens, access_token: 'renewed' } });
+    await adapter.refreshToken();
+    await clock.tickAsync(118000);
+    const command = lock();
+    await status.sent;
+    await clock.tickAsync(2000);
+    status.respond({ data: { response: { state: 'asleep' } } });
+    await command;
+    expect(request.callCount).to.equal(4);
+    await lock();
+    expect(request.callCount).to.equal(6);
+    expect(request.lastCall.args[0].url).to.match(/\/command\/door_lock$/);
+  });
+
+  it('drops a command on a late status 401 without disabling the renewed session', async () => {
+    const status = pauseRequest(0);
+    const command = lock();
+    await status.sent;
+    adapter.session.refresh_token = tokens.refresh_token;
+    request.onSecondCall().resolves({ data: { ...tokens, access_token: 'renewed' } });
+    await adapter.refreshToken();
+    status.fail(failure(401));
+    await command;
+    await clock.tickAsync(30000);
+    expect(request.callCount).to.equal(2);
+    await adapter.updateDrive('A');
+    expect(request.lastCall.args[0].headers.Authorization).to.equal('Bearer renewed');
+  });
+
+  it('waits for persistence during uninterrupted rotation and sends the command only once', async () => {
+    adapter.session.refresh_token = tokens.refresh_token;
+    request.onFirstCall().resolves({ data: { ...tokens, access_token: 'renewed' } });
+    const { writing, release } = pauseSessionWrite(adapter);
+    const renewal = adapter.refreshToken();
+    await writing;
+    const command = lock();
+    await clock.tickAsync(10);
+    expect(request.callCount).to.equal(1);
+    release();
+    await Promise.all([renewal, command]);
+    expect(request.callCount).to.equal(3);
+    expect(request.lastCall.args[0].url).to.match(/\/command\/door_lock$/);
+    expect(request.lastCall.args[0].headers.Authorization).to.equal('Bearer renewed');
+  });
+
+  it('does not send a waiting command if unload interrupts persistence', async () => {
+    adapter.session.refresh_token = tokens.refresh_token;
+    request.onFirstCall().resolves({ data: { ...tokens, access_token: 'renewed' } });
+    const { writing, release } = pauseSessionWrite(adapter);
+    const renewal = adapter.refreshToken();
+    await writing;
+    const command = lock();
+    const stopping = adapter.onUnload(() => {});
+    release();
+    await Promise.all([renewal, command, stopping]);
+    expect(request.callCount).to.equal(1);
+    expect(clock.countTimers()).to.equal(0);
+    expect(JSON.parse((await adapter.getStateAsync('info.fleetSession')).val).access_token).to.equal('renewed');
+  });
+
   for (const state of ['online', 'asleep']) {
     it(`does not wake or command a vehicle when the ${state} response arrives after expiry`, async () => {
       const status = pauseRequest(0);
@@ -622,6 +719,15 @@ describe('Fleet work across session expiry and unload', () => {
     adapter.telemetryConfigurationManager.proxyClient = { request: proxy };
     await adapter.telemetryConfigurationManager.refreshConfigurationStates(['A', 'B']);
     expect(proxy.callCount).to.equal(1);
+  });
+
+  it('stops the telemetry batch on a proxy 401 without disabling direct Fleet access', async () => {
+    const proxy = sinon.stub().rejects(failure(401));
+    adapter.telemetryConfigurationManager.proxyClient = { request: proxy };
+    await adapter.telemetryConfigurationManager.refreshConfigurationStates(['A', 'B']);
+    expect(proxy.callCount).to.equal(1);
+    await adapter.updateDrive('A');
+    expect(request.callCount).to.equal(1);
   });
 
   it('uses the renewed session for the next request of a running poll', async () => {
