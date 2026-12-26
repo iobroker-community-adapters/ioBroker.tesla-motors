@@ -81,6 +81,94 @@ describe('Fleet Telemetry helper', () => {
     expect(getTelemetryStateUpdates('VIN123', 'Soc', { invalid: true })).to.deep.equal([]);
   });
 
+  function createTelemetryReceiver(blockedId) {
+    const states = new Map();
+    const writes = [];
+    const topics = [];
+    const started = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    let blocked = false;
+    const delayFirst = async (id) => {
+      if (id === blockedId && !blocked) {
+        blocked = true;
+        started.resolve();
+        await release.promise;
+      }
+    };
+    const manager = new FleetTelemetryManager({
+      setObjectNotExistsAsync: delayFirst,
+      getStateAsync: async (id) => states.get(id),
+      setStateAsync: async (id, state) => {
+        if (id === 'info.telemetryLastMessage') {
+          await delayFirst(id);
+          topics.push(JSON.parse(state).topic);
+          return;
+        }
+        writes.push({ id, value: state.val });
+        states.set(id, state);
+      },
+    });
+    return { manager, states, writes, topics, started, release };
+  }
+
+  const currentIds = ['VIN123.charge_state.charge_amps', 'VIN123.charge_state.charger_actual_current'];
+  for (const blockedId of ['info.telemetryLastMessage', ...currentIds]) {
+    it(`preserves MQTT arrival order for both ChargeAmps states when ${blockedId} is delayed`, async () => {
+      const { manager, states, writes, topics, started, release } = createTelemetryReceiver(blockedId);
+      for (const id of currentIds) states.set(id, { val: 0 });
+
+      const topic = 'tesla/VIN123/v/ChargeAmps';
+      const charging = manager.handleMessage('tesla', topic, Buffer.from('10'));
+      await started.promise;
+      const stopped = manager.handleMessage('tesla', topic, Buffer.from('0'));
+      const other = manager.handleMessage('tesla', 'tesla/VIN456/v/Soc', Buffer.from('56'));
+      // Let all unblocked, in-memory operations finish before releasing the first message.
+      await new Promise((resolve) => setImmediate(resolve));
+      const otherLevel = states.get('VIN456.charge_state.battery_level')?.val;
+      release.resolve();
+      await Promise.all([charging, stopped, other]);
+
+      expect(otherLevel).to.equal(56);
+      for (const id of currentIds) {
+        expect(writes.filter((write) => write.id === id).map((write) => write.value)).to.deep.equal([10, 0]);
+        expect(states.get(id).val).to.equal(0);
+      }
+      expect(topics).to.deep.equal([topic, topic, 'tesla/VIN456/v/Soc']);
+    });
+  }
+
+  it('orders different MQTT alert topics that write the same last_alert state', async () => {
+    const id = 'VIN123.telemetry.last_alert';
+    const { manager, writes, started, release } = createTelemetryReceiver(id);
+
+    const first = manager.handleMessage('tesla', 'tesla/VIN123/alerts/A/current', Buffer.from('{"value":1}'));
+    await started.promise;
+    const second = manager.handleMessage('tesla', 'tesla/VIN123/alerts/B/current', Buffer.from('{"value":2}'));
+    await new Promise((resolve) => setImmediate(resolve));
+    release.resolve();
+    await Promise.all([first, second]);
+
+    expect(writes).to.deep.equal([{ id, value: '{"value":1}' }, { id, value: '{"value":2}' }]);
+  });
+
+  it('keeps raw, connectivity and error state mappings and skips invalid MQTT metrics', async () => {
+    const { manager, writes } = createTelemetryReceiver();
+    for (const [suffix, payload] of [
+      ['v/InsideTemp', '21.5'],
+      ['connectivity', '{"connected":true}'],
+      ['errors/stream', '{"code":1}'],
+      ['v/Soc', '{"invalid":true}'],
+    ]) {
+      await manager.handleMessage('tesla', `tesla/VIN123/${suffix}`, Buffer.from(payload));
+    }
+
+    expect(writes).to.deep.equal([
+      { id: 'VIN123.telemetry.fields.InsideTemp', value: 21.5 },
+      { id: 'VIN123.telemetry.connectivity', value: '{"connected":true}' },
+      { id: 'VIN123.telemetry.last_error', value: '{"code":1}' },
+    ]);
+  });
+
   it('skips unchanged telemetry state writes', async () => {
     const writes = [];
     const adapter = {
