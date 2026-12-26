@@ -54,6 +54,24 @@ describe('Separate driver and passenger climate setpoints', () => {
         expect(payloads).to.deep.equal([[20.5, 22.5]]);
       });
 
+      it('does not use a zone read that spans a gap in Fleet access', async () => {
+        const reading = Promise.withResolvers();
+        const value = Promise.withResolvers();
+        adapter.getStateAsync = () => {
+          reading.resolve();
+          return value.promise;
+        };
+        adapter.setState = () => {};
+        adapter.setStateAsync = async () => {};
+        const command = adapter.sendCommand('CAR', 'set_temps', 'driver_temp', 20, false);
+        await reading.promise;
+        adapter.expireAccessToken();
+        await adapter.acceptSession({ access_token: 'offline-renewed', expires_in: 60 });
+        value.resolve({ val: 22.5, ack: true });
+        await command;
+        expect(payloads).to.be.empty;
+      });
+
       it('does not guess an unavailable, unconfirmed or invalid opposite setpoint', async () => {
         for (const state of [
           null, { val: '', ack: true }, { val: null, ack: true }, { val: 0, ack: true },
