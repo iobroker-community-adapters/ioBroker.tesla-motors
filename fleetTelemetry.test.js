@@ -81,6 +81,140 @@ describe('Fleet Telemetry helper', () => {
     expect(getTelemetryStateUpdates('VIN123', 'Soc', { invalid: true })).to.deep.equal([]);
   });
 
+  function createTelemetryReceiver(blockedId) {
+    const states = new Map();
+    const writes = [];
+    const topics = [];
+    const started = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    let blocked = false;
+    const delayFirst = async (id) => {
+      if (id === blockedId && !blocked) {
+        blocked = true;
+        started.resolve();
+        await release.promise;
+      }
+    };
+    const manager = new FleetTelemetryManager({
+      setObjectNotExistsAsync: delayFirst,
+      getStateAsync: async (id) => states.get(id),
+      setStateAsync: async (id, state) => {
+        if (id === 'info.telemetryLastMessage') {
+          await delayFirst(id);
+          topics.push(JSON.parse(state).topic);
+          return;
+        }
+        writes.push({ id, value: state.val });
+        states.set(id, state);
+      },
+    });
+    return { manager, states, writes, topics, started, release };
+  }
+
+  const currentIds = ['VIN123.charge_state.charge_amps', 'VIN123.charge_state.charger_actual_current'];
+  for (const blockedId of ['info.telemetryLastMessage', ...currentIds]) {
+    it(`preserves MQTT arrival order for both ChargeAmps states when ${blockedId} is delayed`, async () => {
+      const { manager, states, writes, topics, started, release } = createTelemetryReceiver(blockedId);
+      for (const id of currentIds) states.set(id, { val: 0 });
+
+      const topic = 'tesla/VIN123/v/ChargeAmps';
+      const charging = manager.handleMessage('tesla', topic, Buffer.from('10'));
+      await started.promise;
+      const stopped = manager.handleMessage('tesla', topic, Buffer.from('0'));
+      const other = manager.handleMessage('tesla', 'tesla/VIN456/v/Soc', Buffer.from('56'));
+      // Let all unblocked, in-memory operations finish before releasing the first message.
+      await new Promise((resolve) => setImmediate(resolve));
+      const otherLevel = states.get('VIN456.charge_state.battery_level')?.val;
+      release.resolve();
+      await Promise.all([charging, stopped, other]);
+
+      expect(otherLevel).to.equal(56);
+      for (const id of currentIds) {
+        expect(writes.filter((write) => write.id === id).map((write) => write.value)).to.deep.equal([10, 0]);
+        expect(states.get(id).val).to.equal(0);
+      }
+      expect(topics).to.deep.equal([topic, topic, 'tesla/VIN456/v/Soc']);
+    });
+  }
+
+  it('orders different MQTT alert topics that write the same last_alert state', async () => {
+    const id = 'VIN123.telemetry.last_alert';
+    const { manager, writes, started, release } = createTelemetryReceiver(id);
+
+    const first = manager.handleMessage('tesla', 'tesla/VIN123/alerts/A/current', Buffer.from('{"value":1}'));
+    await started.promise;
+    const second = manager.handleMessage('tesla', 'tesla/VIN123/alerts/B/current', Buffer.from('{"value":2}'));
+    await new Promise((resolve) => setImmediate(resolve));
+    release.resolve();
+    await Promise.all([first, second]);
+
+    expect(writes).to.deep.equal([{ id, value: '{"value":1}' }, { id, value: '{"value":2}' }]);
+  });
+
+  it('deduplicates adjacent queued MQTT values even if the state cannot be read back', async () => {
+    const { manager, states, writes, started, release } = createTelemetryReceiver();
+    for (const key of currentIds) states.set(key, { val: 0 });
+    const id = 'VIN123.charge_state.charger_actual_current';
+    const write = manager.adapter.setStateAsync;
+    manager.adapter.setStateAsync = async (key, state) => {
+      if (key === id && state.val === 10) {
+        started.resolve();
+        await release.promise;
+      }
+      await write(key, state);
+    };
+    manager.adapter.log = { debug: () => {} };
+    let reads = 0;
+    manager.adapter.getStateAsync = async (key) => {
+      if (key === id && ++reads === 2) throw new Error('state temporarily unavailable');
+      return states.get(key);
+    };
+
+    const send = (value) => manager.handleMessage('tesla', 'tesla/VIN123/v/ChargeAmps', Buffer.from(value));
+    const first = send('10');
+    await started.promise;
+    const duplicate = send('10');
+    release.resolve();
+    await Promise.all([first, duplicate]);
+    await send('0');
+
+    expect(writes.filter((write) => write.id === id).map((write) => write.value)).to.deep.equal([10, 0]);
+  });
+
+  it('retries an identical queued value if the preceding write failed', async () => {
+    let attempts = 0;
+    const manager = new FleetTelemetryManager({
+      getStateAsync: async () => ({ val: 0 }),
+      setStateAsync: async () => {
+        if (++attempts === 1) throw new Error('write failed');
+      },
+    });
+    const first = manager.setStateIfChanged('VIN123.drive_state.speed', 10);
+    const retry = manager.setStateIfChanged('VIN123.drive_state.speed', 10);
+
+    await expect(first).to.be.rejectedWith('write failed');
+    expect(await retry).to.equal(true);
+    expect(attempts).to.equal(2);
+  });
+
+  it('keeps raw, connectivity and error state mappings and skips invalid MQTT metrics', async () => {
+    const { manager, writes } = createTelemetryReceiver();
+    for (const [suffix, payload] of [
+      ['v/InsideTemp', '21.5'],
+      ['connectivity', '{"connected":true}'],
+      ['errors/stream', '{"code":1}'],
+      ['v/Soc', '{"invalid":true}'],
+    ]) {
+      await manager.handleMessage('tesla', `tesla/VIN123/${suffix}`, Buffer.from(payload));
+    }
+
+    expect(writes).to.deep.equal([
+      { id: 'VIN123.telemetry.fields.InsideTemp', value: 21.5 },
+      { id: 'VIN123.telemetry.connectivity', value: '{"connected":true}' },
+      { id: 'VIN123.telemetry.last_error', value: '{"code":1}' },
+    ]);
+  });
+
   it('skips unchanged telemetry state writes', async () => {
     const writes = [];
     const adapter = {
@@ -123,6 +257,60 @@ describe('Fleet Telemetry helper', () => {
     expect(writes[0].id).to.equal('VIN123.charge_state.charging_state');
     expect(writes[0].state).to.include({ val: 'Stopped', ack: true });
     expect(writes[0].state.ts).to.be.a('number');
+  });
+
+  it('keeps a return to zero while the previous telemetry write is still pending', async () => {
+    const id = 'VIN123.charge_state.charger_actual_current';
+    const started = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    const writes = [];
+    let stored = 0;
+    const manager = new FleetTelemetryManager({
+      getStateAsync: async () => ({ val: stored }),
+      setStateAsync: async (_id, state) => {
+        if (state.val === 10) {
+          started.resolve();
+          await release.promise;
+        }
+        stored = state.val;
+        writes.push(state);
+      },
+    });
+
+    const charging = manager.setStateIfChanged(id, 10);
+    await started.promise;
+    const stopped = manager.setStateIfChanged(id, 0);
+    const duplicate = manager.setStateIfChanged(id, 0);
+    release.resolve();
+
+    expect(await Promise.all([charging, stopped, duplicate])).to.deep.equal([true, true, false]);
+    expect(writes.map((state) => state.val)).to.deep.equal([10, 0]);
+    expect(writes[1].ts).to.be.greaterThan(writes[0].ts);
+    expect(stored).to.equal(0);
+  });
+
+  it('keeps other states independent and processes queued updates after a failed write', async () => {
+    const id = 'VIN123.drive_state.speed';
+    const blocked = Promise.withResolvers();
+    const writes = [];
+    const manager = new FleetTelemetryManager({
+      getStateAsync: async () => null,
+      setStateAsync: async (key, state) => {
+        if (state.val === 10) {
+          await blocked.promise;
+        }
+        writes.push([key, state.val]);
+      },
+    });
+
+    const failed = manager.setStateIfChanged(id, 10);
+    const next = manager.setStateIfChanged(id, 20);
+    await manager.setStateIfChanged('VIN456.drive_state.speed', 30);
+    expect(writes).to.deep.equal([['VIN456.drive_state.speed', 30]]);
+    blocked.reject(new Error('write failed'));
+    await expect(failed).to.be.rejectedWith('write failed');
+    expect(await next).to.equal(true);
+    expect(writes[1]).to.deep.equal([id, 20]);
   });
 
   it('uses monotonic timestamps for rapid changed telemetry writes', async () => {
