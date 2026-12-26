@@ -31,6 +31,8 @@ module.exports = function createTestAdapter() {
   const adapter = createAdapter();
   const messages = { info: [], warn: [], error: [] };
   Object.assign(adapter, {
+    session: { access_token: 'offline-test' },
+    accessTokenExpiresAt: Infinity,
     config: { ...require('../io-package.json').native },
     log: {
       debug: () => {},

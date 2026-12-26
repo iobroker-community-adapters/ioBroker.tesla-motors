@@ -23,6 +23,8 @@ describe('energy products', () => {
 
   it('registers included numeric products with string IDs in ioBroker', async () => {
     const adapter = createOfflineAdapter();
+    adapter.session.access_token = 'offline-test';
+    adapter.accessTokenExpiresAt = Infinity;
     const products = [
       { id: 2345, energy_site_id: 1, resource_type: 'battery' },
       { id: 234, energy_site_id: 2, resource_type: 'battery' },

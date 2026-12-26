@@ -11,7 +11,6 @@ describe('Remote state writes', () => {
 
   beforeEach(async () => {
     ({ adapter } = createTestAdapter());
-    adapter.session.access_token = 'offline-test';
     roles = {};
     calls = [];
     adapter.requestClient = async () => ({

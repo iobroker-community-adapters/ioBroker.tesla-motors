@@ -34,6 +34,7 @@ describe('Fleet API polling', () => {
     clock = sinon.useFakeTimers();
     adapter = createAdapter();
     adapter.session.access_token = 'offline-test';
+    adapter.accessTokenExpiresAt = Infinity;
     Object.assign(adapter, { setTimeout, clearTimeout, setInterval, clearInterval });
     adapter.log = { debug() {}, info() {}, warn() {}, error: sinon.spy() };
     adapter.json2iob.parse = sinon.spy();
@@ -139,6 +140,31 @@ describe('Fleet API polling', () => {
     await clock.tickAsync(5000);
     expect(requests).to.be.empty;
   });
+
+  for (const reason of ['expiry', 'unload']) {
+    it(`clears per-product follow-ups and ignores late command results on ${reason}`, async () => {
+      await remote('A', 'door_lock');
+      await remote('site', 'operation-backup');
+      expect(adapter.refreshTimeouts.size).to.equal(2);
+      const sent = Promise.withResolvers();
+      const result = Promise.withResolvers();
+      adapter.sendCommand.onThirdCall().callsFake(() => {
+        sent.resolve();
+        return result.promise;
+      });
+      const command = remote('B', 'door_unlock');
+      await sent.promise;
+      requests.length = 0;
+      if (reason === 'expiry') adapter.expireAccessToken();
+      else await adapter.onUnload(() => {});
+      result.resolve();
+      await command;
+      expect(adapter.refreshTimeouts.size).to.equal(0);
+      expect(clock.countTimers()).to.equal(0);
+      await clock.tickAsync(6000);
+      expect(requests).to.be.empty;
+    });
+  }
 
   it('does not refresh a product that disappeared before its follow-up', async () => {
     await remote('A', 'door_lock');
