@@ -60,10 +60,48 @@ describe('Charge history migration', () => {
     expect(states.has('info.migrations')).to.equal(false);
     expect(messages.warn[0]).to.include('deletion failed');
   });
+
+  it('does not rerun or overwrite completed migrations after a transient marker read error', async () => {
+    const { adapter, states, messages } = createHistoryAdapter();
+    const saved = JSON.stringify({ other: { done: true }, dropChargeHistory_v1: { removed: 3 } });
+    states.set('info.migrations', saved);
+    const read = adapter.getStateAsync;
+    adapter.getStateAsync = async () => {
+      throw new Error('read failed');
+    };
+    const deleted = [];
+    adapter.getAdapterObjectsAsync = async () => ({ 'VIN1.charge_history.charging_history_graph': {} });
+    adapter.delObjectAsync = async (id) => deleted.push(id);
+
+    await adapter.runOneShotMigrations();
+    adapter.getStateAsync = read;
+    await adapter.runOneShotMigrations();
+
+    expect(messages.warn[0]).to.include('info.migrations');
+    expect(deleted).to.be.empty;
+    expect(states.get('info.migrations')).to.equal(saved);
+  });
+
+  it('leaves malformed migration maps untouched', async () => {
+    for (const saved of ['not-json', '[]', 'null']) {
+      const { adapter, states } = createHistoryAdapter();
+      states.set('info.migrations', saved);
+      adapter.getAdapterObjectsAsync = async () => ({});
+      await adapter.runOneShotMigrations();
+      expect(states.get('info.migrations')).to.equal(saved);
+    }
+  });
 });
 
 describe('Charge history sync', () => {
-  for (const response of [{}, '{}\n', null, { charging_history_graph: { points: [1] }, gas_savings: { card: {} } }]) {
+  for (const response of [
+    {},
+    '{}\n',
+    null,
+    { charging_history_graph: { points: [1] }, gas_savings: { card: {} } },
+    { total_charged: { value: null } },
+    { energy_cost_breakdown: { items: [] } },
+  ]) {
     it(`does not parse or report success for empty history: ${JSON.stringify(response)}`, async () => {
       const { adapter, states } = createHistoryAdapter(response);
       adapter.config.telemetryEnabled = true;
@@ -78,6 +116,22 @@ describe('Charge history sync', () => {
       expect(states.get('VIN1.charge_history.total_charged.value')).to.equal(42);
     });
   }
+
+  it('keeps existing values and array indexes when only part of the history contains data', async () => {
+    const { adapter, states } = createHistoryAdapter({
+      total_charged: { value: null },
+      energy_cost_breakdown: { items: [{ value: null }, { value: 0 }] },
+    });
+    states.set('VIN1.charge_history.total_charged.value', 42);
+    states.set('VIN1.charge_history.energy_cost_breakdown.items01.value', 15);
+
+    await adapter.updateVehicleChargeHistory('VIN1');
+
+    expect(states.get('VIN1.charge_history.total_charged.value')).to.equal(42);
+    expect(states.get('VIN1.charge_history.energy_cost_breakdown.items01.value')).to.equal(15);
+    expect(states.get('VIN1.charge_history.energy_cost_breakdown.items02.value')).to.equal(0);
+    expect(JSON.parse(states.get(diagnostic)).status).to.equal('success');
+  });
 
   it('recreates aggregate states from JSON strings in ordinary polling mode without importing chart or UI data', async () => {
     const { adapter, states } = createHistoryAdapter(JSON.stringify({

@@ -304,12 +304,16 @@ class Teslamotors extends utils.Adapter {
     let done = {};
     try {
       const cur = await this.getStateAsync('info.migrations');
-      if (cur && typeof cur.val === 'string' && cur.val) {
-        const parsed = JSON.parse(cur.val);
-        if (parsed && typeof parsed === 'object') done = parsed;
+      if (cur?.val != null) {
+        const parsed = typeof cur.val === 'string' ? JSON.parse(cur.val) : null;
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          throw new Error('Expected a JSON map');
+        }
+        done = parsed;
       }
     } catch (/** @type {any} */ e) {
-      this.log.warn('info.migrations state unreadable, treating as empty: ' + e.message);
+      this.log.warn('info.migrations state unreadable, skipping migrations until the next start: ' + e.message);
+      return;
     }
 
     if (!done.dropChargeHistory_v1) {
