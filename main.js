@@ -1702,9 +1702,16 @@ class Teslamotors extends utils.Adapter {
       data: data,
     })
       .then((res) => {
-        removeVehicleTokens(res.data && res.data.response);
+        const response = res.data?.response;
+        removeVehicleTokens(response);
         this.log.debug(JSON.stringify(res.data));
-        return res.data.response;
+        // HTTP 200 confirms delivery to Fleet, not acceptance by the car.
+        if (response?.result !== true) {
+          const reason = response?.result === false ? response.reason || 'rejected' : 'no confirmation';
+          this.log.warn(`Fleet command ${command} for ${vin}: ${reason}`);
+          return null;
+        }
+        return response;
       })
       .catch((error) => {
         if (this.logMissingScopesHint(error, `Fleet command ${command} failed for ${vin}`)) {
@@ -1801,6 +1808,16 @@ class Teslamotors extends utils.Adapter {
     this.log.info(`Sending signed command: ${command}${action ? '-' + action : ''} to ${vin}`);
     try {
       const result = await this.executeSignedCommand(signer, command, action, value);
+      if (result === null) {
+        // Unsupported commands already emitted a warning in executeSignedCommand.
+        return null;
+      }
+      // CarServer and VCSEC both encode OPERATIONSTATUS_OK as 0. A missing
+      // status or VCSEC's WAIT is not confirmation and must not trigger a retry.
+      if (result?.actionStatus?.result !== 0 && result?.commandStatus?.operationStatus !== 0) {
+        this.log.warn(`No success confirmation for signed command ${command} on ${vin}`);
+        return null;
+      }
       this.log.info(`Command ${command} successful for ${vin}`);
       return result;
     } catch (/** @type {any} */ error) {
