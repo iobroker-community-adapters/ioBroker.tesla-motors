@@ -3,6 +3,7 @@
 const utils = require('@iobroker/adapter-core');
 const axios = require('axios').default;
 const qs = require('qs');
+const { initializeRemote } = require('./lib/schedule');
 const Json2iob = require('./lib/json2iob');
 const { aggregateEnergy, isExcluded } = require('./lib/energy');
 const { loadProtos, TeslaCommandSigner, parseECKeyFromPem } = require('./lib/teslaSign');
@@ -684,10 +685,10 @@ class Teslamotors extends utils.Adapter {
             {
               command: 'set_scheduled_charging',
               name: 'Number of minutes from midnight in intervals of 15',
-              type: 'json',
-              role: 'state',
+              type: 'string',
+              role: 'json',
             },
-            { command: 'set_scheduled_departure', name: 'Change default json to modify', type: 'json', role: 'state' },
+            { command: 'set_scheduled_departure', name: 'Change default json to modify', type: 'string', role: 'json' },
             { command: 'set_charging_amps-charging_amps', type: 'number', role: 'level' },
             { command: 'remote_seat_heater_request-0', type: 'number', role: 'level' },
             { command: 'remote_seat_heater_request-1', type: 'number', role: 'level' },
@@ -731,44 +732,9 @@ class Teslamotors extends utils.Adapter {
               },
             ];
           }
-          remoteArray.forEach(async (remote) => {
-            await this.setObjectNotExistsAsync(id + '.remote.' + remote.command, {
-              type: 'state',
-              common: {
-                name: remote.name || '',
-                type: /** @type {ioBroker.CommonType} */ (remote.type || 'boolean'),
-                role: remote.role || 'button',
-                write: true,
-                read: true,
-              },
-              native: {},
-            });
-            if (remote.command === 'set_scheduled_departure') {
-              this.setState(
-                id + '.remote.' + remote.command,
-                `{
-                                "departure_time": 375,
-                                "preconditioning_weekdays_only": false,
-                                "enable": true,
-                                "off_peak_charging_enabled": true,
-                                "preconditioning_enabled": false,
-                                "end_off_peak_time": 420,
-                                "off_peak_charging_weekdays_only": true
-                            }`,
-                true,
-              );
-            }
-            if (remote.command === 'set_scheduled_charging') {
-              this.setState(
-                id + '.remote.' + remote.command,
-                `{
-                                    "time": 0,
-                                    "enable": true
-                                }`,
-                true,
-              );
-            }
-          });
+          for (const remote of remoteArray) {
+            await initializeRemote(this, id + '.remote.' + remote.command, remote);
+          }
           this.delObjectAsync(
             this.name + '.' + this.instance + '.' + id + '.remote.set_scheduled_charging-scheduled_charging',
           );
