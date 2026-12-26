@@ -12,7 +12,7 @@ const {
   FleetTelemetryConfigurationManager,
   isFleetTelemetryAdminCommand,
 } = require('./lib/fleetTelemetryConfig');
-const { removeVehicleTokens } = require('./lib/teslaResponse');
+const { getChargeHistoryAggregates, removeVehicleTokens } = require('./lib/teslaResponse');
 const { getMissingScopesHint, isMissingScopesError } = require('./lib/oauthError');
 const {
   buildFleetVehicleCommandPayload,
@@ -216,7 +216,8 @@ class Teslamotors extends utils.Adapter {
    * @param {Record<string, any>} payload
    */
   async setTelemetryDiagnosticState(id, payload) {
-    if (!this.isTelemetryEnabled()) {
+    // Charge history comes from the same Fleet endpoint in both polling modes.
+    if (!this.isTelemetryEnabled() && id !== 'info.telemetryLastChargeHistorySync') {
       return;
     }
     await this.setStateAsync(
@@ -318,14 +319,8 @@ class Teslamotors extends utils.Adapter {
    * Runs one-shot migrations on adapter startup. Each migration writes a
    * marker into `info.migrations` (JSON map) so it never executes twice.
    *
-   * Current migrations:
-   *   - `dropChargeHistory_v1`: deletes every `<VIN>.charge_history.*`
-   *     channel/state from the instance. The `charge_history` endpoint
-   *     creates thousands of UI-only graph points (Tesla app chart data)
-   *     that are useless for automations. The endpoint itself is still
-   *     available; users who want the aggregate values back can clear the
-   *     `excludeElementList` and they will be re-created on the next call,
-   *     but without the dropped `charging_history_graph` subtree.
+   * Keep the original `dropChargeHistory_v1` marker, but remove only Tesla's
+   * chart data. The API may not return the existing aggregates again.
    */
   async runOneShotMigrations() {
     await this.setObjectNotExistsAsync('info.migrations', {
@@ -336,32 +331,33 @@ class Teslamotors extends utils.Adapter {
     let done = {};
     try {
       const cur = await this.getStateAsync('info.migrations');
-      if (cur && typeof cur.val === 'string' && cur.val) {
-        const parsed = JSON.parse(cur.val);
-        if (parsed && typeof parsed === 'object') done = parsed;
+      if (cur?.val != null) {
+        const parsed = typeof cur.val === 'string' ? JSON.parse(cur.val) : null;
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          throw new Error('Expected a JSON map');
+        }
+        done = parsed;
       }
     } catch (/** @type {any} */ e) {
-      this.log.warn('info.migrations state unreadable, treating as empty: ' + e.message);
+      this.log.warn('info.migrations state unreadable, skipping migrations until the next start: ' + e.message);
+      return;
     }
 
     if (!done.dropChargeHistory_v1) {
       try {
-        // Match `<instance>.<vin>.charge_history` and everything below it.
-        // getAdapterObjectsAsync gives all objects for this instance, scoped
-        // by namespace, so we don't touch foreign objects.
         const objects = await this.getAdapterObjectsAsync();
-        const targets = Object.keys(objects).filter((id) => /\.charge_history(\..+)?$/.test(id));
-        let removed = 0;
-        for (const id of targets) {
-          try {
-            await this.delObjectAsync(id, { recursive: true });
-            removed++;
-          } catch (/** @type {any} */ e) {
-            this.log.debug('Could not delete ' + id + ': ' + e.message);
-          }
+        const graphs = new Set();
+        const prefix = `${this.namespace}.`;
+        for (const id of Object.keys(objects)) {
+          const path = id.startsWith(prefix) ? id.slice(prefix.length) : id;
+          const graph = /^[^.]+\.charge_history\.charging_history_graph(?=\.|$)/.exec(path);
+          if (graph) graphs.add(graph[0]);
         }
-        this.log.info('Migration dropChargeHistory_v1: removed ' + removed + ' charge_history objects');
-        done.dropChargeHistory_v1 = { ts: new Date().toISOString(), removed };
+        for (const graph of graphs) {
+          await this.delObjectAsync(graph, { recursive: true });
+        }
+        this.log.info(`Migration dropChargeHistory_v1: removed ${graphs.size} charge history graphs`);
+        done.dropChargeHistory_v1 = { ts: new Date().toISOString(), removed: graphs.size };
         await this.setStateAsync('info.migrations', JSON.stringify(done), true);
       } catch (/** @type {any} */ e) {
         this.log.warn('Migration dropChargeHistory_v1 failed (will retry next start): ' + e.message);
@@ -989,24 +985,21 @@ class Teslamotors extends utils.Adapter {
     try {
       const url = this.getFleetApiBaseUrl() + '/api/1/vehicles/' + vin + '/charge_history';
       const res = await this.requestClient({ method: 'post', url: url, headers: this.getFleetHeaders() });
-      if (res.data && res.data.response) {
-        removeVehicleTokens(res.data.response);
-        const data = res.data.response;
-        // charging_history_graph is the Tesla app's chart data (thousands of
-        // line points, only useful for visual rendering). Drop it entirely —
-        // the aggregate values (total_charged, energy_cost_breakdown,
-        // gas_savings) carry the information that's useful for automations.
-        delete data.charging_history_graph;
-        if (data.gas_savings) delete data.gas_savings.card;
-        if (data.energy_cost_breakdown) delete data.energy_cost_breakdown.card;
-        if (data.charging_tips) delete data.charging_tips;
-        this.json2iob.parse(vin + '.charge_history', data, { preferedArrayName: 'title', forceIndex: true });
-        await this.setTelemetryDiagnosticState('info.telemetryLastChargeHistorySync', {
-          vin,
-          endpoint: 'charge_history',
-          status: 'success',
+      const data = getChargeHistoryAggregates(res.data?.response);
+      if (data) {
+        await this.json2iob.parse(vin + '.charge_history', data, {
+          preferedArrayName: 'title',
+          forceIndex: true,
+          throwOnError: true,
         });
+      } else {
+        this.log.debug(`Charge history returned no aggregate data for ${vin}`);
       }
+      await this.setTelemetryDiagnosticState('info.telemetryLastChargeHistorySync', {
+        vin,
+        endpoint: 'charge_history',
+        status: data ? 'success' : 'empty',
+      });
     } catch (/** @type {any} */ error) {
       await this.setTelemetryDiagnosticState('info.telemetryLastChargeHistorySync', {
         vin,
