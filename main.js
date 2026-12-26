@@ -1950,9 +1950,11 @@ class Teslamotors extends utils.Adapter {
       case 'auto_conditioning_stop':
         return signer.hvacAutoOff();
       case 'set_temps': {
+        const generation = this.fleetGeneration;
         const temperatures = await buildFleetVehicleCommandPayload(command, action, value, {
           readState: (stateId) => this.getStateAsync(`${signer.vin}.${stateId}`),
         });
+        if (!this.canUseFleet(generation)) return null;
         return signer.setTemps(temperatures.driver_temp, temperatures.passenger_temp);
       }
       case 'set_preconditioning_max':
