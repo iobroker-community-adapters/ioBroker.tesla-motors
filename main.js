@@ -438,14 +438,31 @@ class Teslamotors extends utils.Adapter {
 
   // A token may expire during startup, or /products may reject it. Resume
   // discovery once after renewal, before subscribing or installing intervals.
-  async initializeFleet() {
+  async initializeFleet(retry = false) {
     this.fleetStartupPending = false;
+    let unauthorized = false;
     if (this.canUseFleet()) {
       this.log.info('Receive device list');
-      await this.getDeviceList();
+      try {
+        await this.getDeviceList({ throwOnError: true });
+      } catch (error) {
+        // Other discovery errors are logged by getDeviceList as before.
+        unauthorized = error?.response?.status === 401;
+      }
     }
-    if (!this.canUseFleet()) {
-      this.fleetStartupPending = !this.unloading && hasToken(this.session.refresh_token);
+    if (this.unloading) return;
+    if (unauthorized || !this.canUseFleet()) {
+      if (retry) {
+        // Do not turn a persistent /products 401 into an endless grant loop.
+        this.clearTokenTimers();
+        this.setState('info.connection', false, true);
+        this.log.error('Fleet discovery still unauthorized after renewal. Check permissions and restart the adapter.');
+      } else if (this.canUseFleet()) {
+        // The rejected request used the previous token. No new grant needed.
+        await this.initializeFleet(true);
+      } else {
+        this.fleetStartupPending = hasToken(this.session.refresh_token);
+      }
       return;
     }
 
@@ -889,7 +906,7 @@ class Teslamotors extends utils.Adapter {
         }
       })
       .catch(async (error) => {
-        if (!this.canUseFleet()) {
+        if (error?.response?.status === 401 || !this.canUseFleet()) {
           if (options.throwOnError) throw error;
           return;
         }
@@ -1685,7 +1702,7 @@ class Teslamotors extends utils.Adapter {
       return false;
     }
     const renewed = await this.runTokenGrant(() => this.refreshSession(firstStart));
-    if (renewed && this.fleetStartupPending) await this.initializeFleet();
+    if (renewed && this.fleetStartupPending) await this.initializeFleet(true);
     return renewed;
   }
 
