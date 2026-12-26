@@ -83,7 +83,8 @@ class Teslamotors extends utils.Adapter {
     this.accessTokenExpiresAt = 0;
     this.fleetGeneration = 0;
     this.pendingSessionSave = null;
-    this.fleetStartupPending = false;
+    this.fleetStartup = 'discovering';
+    this.discoveryAttempts = 0;
     this.discoveryRetry = null;
     this.unloading = false;
     this.wakeDelays = new Map();
@@ -93,6 +94,8 @@ class Teslamotors extends utils.Adapter {
     this.lastActive = {};
     this.lastChargeHistory = {};
     this.updateIntervalDrive = {};
+    this.drivePollSequence = 0;
+    this.lastDrivePoll = new Map();
     this.refreshTimeouts = new Map();
     this.pollOrder = new FleetPollOrder();
     this.idArray = [];
@@ -105,8 +108,6 @@ class Teslamotors extends utils.Adapter {
     this.energyDisabledPaths = {};
 
     this.json2iob = new Json2iob(this);
-    this.vin2id = {};
-    this.id2vin = {};
     this.commandSigners = {}; // Per-VIN TeslaCommandSigner instances
     this.vehicleCommandProtocolRequired = {}; // Per-VIN command signing requirement
 
@@ -127,8 +128,12 @@ class Teslamotors extends utils.Adapter {
     return FLEET_API_REGIONS[region] || FLEET_API_REGIONS.eu;
   }
 
+  fleetStopped() {
+    return this.unloading || this.fleetStartup === 'failed';
+  }
+
   canUseFleet(generation = this.fleetGeneration) {
-    return !this.unloading && generation === this.fleetGeneration &&
+    return !this.fleetStopped() && generation === this.fleetGeneration &&
       hasToken(this.session.access_token) && Date.now() < this.accessTokenExpiresAt;
   }
 
@@ -472,47 +477,53 @@ class Teslamotors extends utils.Adapter {
 
   // A token may expire during startup, or /products may reject it. Resume
   // discovery once after renewal, before subscribing or installing intervals.
-  async initializeFleet(retry = false) {
-    this.fleetStartupPending = false;
+  async initializeFleet() {
+    if (this.fleetStopped()) return;
+    // A discovery timer can fire during OAuth backoff. Preserve the pending
+    // renewal and count only attempts that actually reach discovery.
+    if (!this.canUseFleet()) {
+      this.fleetStartup = 'waitingForToken';
+      return;
+    }
+    this.fleetStartup = 'discovering';
+    this.discoveryAttempts++;
     const generation = this.fleetGeneration;
     let failure;
-    if (this.canUseFleet()) {
-      this.log.info('Receive device list');
-      try {
-        await this.getDeviceList({ throwOnError: true });
-      } catch (error) {
-        failure = error;
-      }
+    this.log.info('Receive device list');
+    try {
+      await this.getDeviceList({ throwOnError: true });
+    } catch (error) {
+      failure = error;
     }
     // A previous token can return 401 while its replacement is still being
     // persisted. Wait before deciding whether the one retry can be dispatched.
     if (this.pendingSessionSave) await (this.grantInProgress || this.pendingSessionSave);
-    if (this.unloading) return;
+    if (this.fleetStopped()) return;
     if (failure || !this.canUseFleet(generation)) {
       this.setState('info.connection', false, true);
-      if (retry) {
-        // Never start empty polling or loop through grants after a failed retry.
+      const delay = failure && failure.response?.status !== 401 && this.canUseFleet(generation)
+        ? getRefreshRetryDelay(failure) : undefined;
+      if (this.discoveryAttempts >= 2 || delay === 0) {
+        // A concurrent grant may still finish saving a rotated refresh token,
+        // but must not reconnect or install new timers after terminal failure.
+        this.fleetStartup = 'failed';
         this.clearTokenTimers();
-        this.log.error('Fleet discovery failed again. Check permissions and connectivity, then restart the adapter.');
-      } else if (failure && failure.response?.status !== 401 && this.canUseFleet(generation)) {
-        const delay = getRefreshRetryDelay(failure);
-        if (delay) {
-          this.discoveryRetry = this.setTimeout(() => {
-            this.discoveryRetry = null;
-            if (!this.unloading) return this.initializeFleet(true);
-          }, delay);
-        } else {
-          this.clearTokenTimers();
-        }
+        this.log.error('Fleet discovery failed. Check permissions and connectivity, then restart the adapter.');
+      } else if (delay) {
+        this.discoveryRetry = this.setTimeout(() => {
+          this.discoveryRetry = null;
+          return this.initializeFleet();
+        }, delay);
       } else if (this.canUseFleet()) {
         // The rejected request used the previous token. No new grant needed.
-        await this.initializeFleet(true);
+        await this.initializeFleet();
       } else {
-        this.fleetStartupPending = hasToken(this.session.refresh_token);
+        this.fleetStartup = 'waitingForToken';
       }
       return;
     }
 
+    this.fleetStartup = 'ready';
     this.setState('info.connection', true, true);
     this.subscribeStates('*');
     if (this.isTelemetryEnabled()) {
@@ -529,14 +540,14 @@ class Teslamotors extends utils.Adapter {
       }
     }
 
-    if (this.unloading || !hasToken(this.session.access_token)) return;
+    if (this.fleetStopped() || !hasToken(this.session.access_token)) return;
     const normalUpdateInterval = this.getNormalUpdateIntervalSeconds();
     if (normalUpdateInterval > 0) {
       this.log.info('Device list received, ' + this.idArray.length + ' devices found. Starting first update (forceUpdate=true)');
       await this.updateDevices(true);
       // A renewable 401 pauses requests, but still needs the regular
       // interval to resume polling after the scheduled refresh.
-      if (this.unloading || !hasToken(this.session.access_token)) return;
+      if (this.fleetStopped() || !hasToken(this.session.access_token)) return;
       this.updateInterval = this.setInterval(async () => {
         await this.updateDevices();
       }, normalUpdateInterval * 1000);
@@ -677,8 +688,9 @@ class Teslamotors extends utils.Adapter {
     this.pendingSessionSave = this.saveSession().then(saved => saved || this.saveSession());
     const saved = await this.pendingSessionSave;
     this.pendingSessionSave = null;
-    if (this.unloading) return false;
+    if (this.fleetStopped()) return false;
     if (!saved) {
+      this.fleetStartup = 'failed';
       this.accessTokenExpiresAt = 0;
       this.clearTokenTimers();
       this.stopFleetPolling();
@@ -696,7 +708,7 @@ class Teslamotors extends utils.Adapter {
       return false;
     }
     this.parseJwtToken(session.access_token);
-    this.setState('info.connection', this.canUseFleet(), true);
+    this.setState('info.connection', this.fleetStartup === 'ready' && this.canUseFleet(), true);
     if (!renewable) {
       this.log.warn('Tesla did not return a refresh token. Automatic renewal is disabled. ' + REAUTHORIZE);
     }
@@ -732,16 +744,27 @@ class Teslamotors extends utils.Adapter {
         removeVehicleTokens(res.data && res.data.response);
         this.log.debug(JSON.stringify(res.data));
 
-        this.idArray = [];
-        this.log.info(`Found ${res.data.response.length} devices`);
+        // The ioBroker state root is the identity for commands, polling and
+        // parsing. Two energy devices can share (or omit) the numeric API ID.
+        // Reject both sides of a collision before making either controllable.
+        const byId = new Map();
         for (const device of res.data.response) {
-          checkDiscovery();
-          if (!device.id && !device.id_s && !device.vin) {
-            this.log.info('No ID found for device ' + JSON.stringify(device));
+          const raw = device?.vin || device?.id_s || device?.id;
+          if (!(typeof raw === 'string' && raw.trim()) && !Number.isSafeInteger(raw)) {
+            this.log.warn('Ignoring product without a reliable identifier');
             continue;
           }
-          // Prefer the exact decimal string: JSON numbers may already be rounded.
-          const id = String(device.vin || device.id_s || device.id);
+          const id = String(raw);
+          byId.set(id, byId.has(id) ? null : device);
+        }
+        const products = [];
+        this.log.info(`Found ${res.data.response.length} devices`);
+        for (const [id, device] of byId) {
+          checkDiscovery();
+          if (!device) {
+            this.log.warn('Ignoring duplicate device identifier ' + id);
+            continue;
+          }
           if (isExcluded(this.config.excludeDeviceList, id)) {
             this.log.info('Skip device ' + id);
             continue;
@@ -757,9 +780,7 @@ class Teslamotors extends utils.Adapter {
             if (vehicleCommandProtocolRequired !== undefined) {
               this.vehicleCommandProtocolRequired[id] = vehicleCommandProtocolRequired;
             }
-            this.vin2id[id] = id;
-            this.id2vin[id] = id;
-            this.idArray.push({
+            products.push({
               id: id,
               type: 'vehicle',
               vehicle_id: device.vehicle_id,
@@ -815,15 +836,13 @@ class Teslamotors extends utils.Adapter {
               this.log.info(`No private key configured - vehicle commands requiring signing will not work for ${id}`);
             }
           } else {
-            if (!device.energy_site_id) {
-              this.log.warn('No energy_site_id found for device ' + JSON.stringify(device));
+            const site = device.energy_site_id;
+            if (!(typeof site === 'string' && /^[1-9]\d*$/.test(site)) && !(Number.isSafeInteger(site) && site > 0)) {
+              this.log.warn('No reliable energy_site_id found for device ' + id);
               continue;
             }
-            const deviceId = String(device.id_s || device.id);
-            this.vin2id[id] = deviceId;
-            this.id2vin[deviceId] = id;
-            this.idArray.push({
-              id: deviceId,
+            products.push({
+              id,
               type: device.resource_type || 'unknown',
               energy_site_id: device.energy_site_id,
             });
@@ -899,6 +918,8 @@ class Teslamotors extends utils.Adapter {
           // "State ...tokens has no existing object" on later updates.
           await this.delObjectAsync(id + '.tokens', { recursive: true }).catch(() => {});
         }
+        checkDiscovery();
+        this.idArray = products;
       })
       .catch(async (error) => {
         if (error?.response?.status === 401 || !this.canUseFleet(generation)) {
@@ -1218,6 +1239,7 @@ class Teslamotors extends utils.Adapter {
 
     // Free API call - check vehicle state without using quota (like HA coordinator.py:103)
     let state;
+    const statusPoll = ++this.drivePollSequence;
     try {
       const stateRes = await this.requestFleet({
         pollId: vin,
@@ -1226,8 +1248,9 @@ class Teslamotors extends utils.Adapter {
       });
       if (!this.canUseFleet(generation)) return;
       removeVehicleTokens(stateRes.data && stateRes.data.response);
-      this.json2iob.parse(vin, stateRes.data.response, { preferedArrayName: 'timestamp' });
       state = stateRes.data.response.state;
+      if (state !== 'online' && !this.acceptDrivePoll(vin, statusPoll)) return;
+      this.json2iob.parse(vin, stateRes.data.response, { preferedArrayName: 'timestamp' });
       this.log.debug(vin + ' state check response keys: ' + Object.keys(stateRes.data.response || {}).join(', '));
     } catch (/** @type {any} */ error) {
       if (!this.canUseFleet(generation)) return;
@@ -1363,6 +1386,7 @@ class Teslamotors extends utils.Adapter {
     try {
       const url = fleetBase + '/api/1/vehicles/' + vin + '/vehicle_data?endpoints=' + endpoints.join('%3B');
       this.log.debug(vin + ' fetching vehicle_data: ' + endpoints.join(';'));
+      const drivePoll = endpoints.includes('drive_state') ? ++this.drivePollSequence : 0;
       const res = await this.requestFleet({ method: 'get', url, pollId: vin });
       if (!this.canUseFleet(generation)) return;
 
@@ -1381,6 +1405,11 @@ class Teslamotors extends utils.Adapter {
       removeVehicleTokens(res.data && res.data.response);
 
       const data = res.data.response;
+      if (drivePoll && !this.acceptDrivePoll(vin, drivePoll)) {
+        // A faster drive-only request already supplied a newer gear. Keep
+        // unrelated data (battery, climate, etc.) from the regular request.
+        delete data.drive_state;
+      }
       const dataKeys = Object.keys(data);
       this.log.debug(vin + ' vehicle_data received, keys: ' + dataKeys.join(', '));
 
@@ -1408,7 +1437,7 @@ class Teslamotors extends utils.Adapter {
 
       if (!this.canUseFleet(generation)) return;
       // Location-only replies can contain drive_state coordinates without a gear.
-      if (endpoints.includes('drive_state')) {
+      if (drivePoll && this.lastDrivePoll.get(vin) === drivePoll) {
         if (this.config.intervalDrive > 0 && this.isDriving(data)) {
           this.updateIntervalDrive[vin] ??= this.setInterval(() => this.updateDrive(vin), this.config.intervalDrive * 1000);
         } else {
@@ -1541,7 +1570,7 @@ class Teslamotors extends utils.Adapter {
             forceIndex = true;
           }
 
-          this.json2iob.parse(this.id2vin[id] + element.path, data, {
+          this.json2iob.parse(id + element.path, data, {
             preferedArrayName: preferedArrayName,
             forceIndex: forceIndex,
           });
@@ -1580,6 +1609,14 @@ class Teslamotors extends utils.Adapter {
     return (!data?.state || data.state === 'online') && ['D', 'R', 'N'].includes(data?.drive_state?.shift_state);
   }
 
+  // Compare completed responses, not starts: if the network is slower than
+  // the interval, discarding every overlapping request would starve updates.
+  acceptDrivePoll(vin, sequence) {
+    if (sequence < (this.lastDrivePoll.get(vin) || 0)) return false;
+    this.lastDrivePoll.set(vin, sequence);
+    return true;
+  }
+
   stopDriveInterval(vin) {
     const interval = this.updateIntervalDrive[vin];
     if (!interval) return;
@@ -1594,6 +1631,7 @@ class Teslamotors extends utils.Adapter {
     if (!this.canUseFleet()) return;
     const generation = this.fleetGeneration;
     const interval = this.updateIntervalDrive[vin];
+    const sequence = ++this.drivePollSequence;
     const isCurrent = () => this.canUseFleet(generation) && this.updateIntervalDrive[vin] === interval;
     try {
       const res = await this.requestFleet({
@@ -1601,7 +1639,7 @@ class Teslamotors extends utils.Adapter {
         method: 'get',
         url: this.getFleetApiBaseUrl() + '/api/1/vehicles/' + vin + '/vehicle_data?endpoints=drive_state',
       });
-      if (!isCurrent()) return;
+      if (!isCurrent() || !this.acceptDrivePoll(vin, sequence)) return;
       const data = res.data?.response;
       // A late fast-poll response must never restart an interval after sleep.
       if (!this.isDriving(data)) this.stopDriveInterval(vin);
@@ -1611,7 +1649,7 @@ class Teslamotors extends utils.Adapter {
     } catch (error) {
       if (!isCurrent() || error.response?.status === 401) return;
       if (error.response && (error.response.status >= 500 || error.response.status === 408)) {
-        if (error.response.status === 408) this.stopDriveInterval(vin);
+        if (error.response.status === 408 && this.acceptDrivePoll(vin, sequence)) this.stopDriveInterval(vin);
         this.log.debug('Drive update error: ' + error.response.status);
         return;
       }
@@ -1671,7 +1709,7 @@ class Teslamotors extends utils.Adapter {
    */
   async runTokenGrant(exchange) {
     if (this.grantInProgress) return this.grantInProgress;
-    if (this.unloading) return false;
+    if (this.fleetStopped()) return false;
     this.clearTokenTimers();
     this.grantInProgress = exchange();
     try {
@@ -1688,7 +1726,7 @@ class Teslamotors extends utils.Adapter {
       return false;
     }
     const renewed = await this.runTokenGrant(() => this.refreshSession(firstStart));
-    if (renewed && this.fleetStartupPending) await this.initializeFleet(true);
+    if (renewed && this.fleetStartup === 'waitingForToken') await this.initializeFleet();
     return renewed;
   }
 
@@ -1701,7 +1739,7 @@ class Teslamotors extends utils.Adapter {
         refresh_token: this.session.refresh_token,
       });
     } catch (error) {
-      if (this.unloading) return false;
+      if (this.fleetStopped()) return false;
       this.setState('info.connection', false, true);
       const delay = getRefreshRetryDelay(error);
       const status = error?.response?.status;
@@ -1739,7 +1777,7 @@ class Teslamotors extends utils.Adapter {
    * Schedule a token refresh in 30 seconds (deduped).
    */
   scheduleTokenRefresh() {
-    if (this.unloading || this.grantInProgress || this.refreshTokenTimeout) return;
+    if (this.fleetStopped() || this.grantInProgress || this.refreshTokenTimeout) return;
     if (!hasToken(this.session.refresh_token)) {
       this.expireAccessToken();
       return;
@@ -2389,7 +2427,7 @@ class Teslamotors extends utils.Adapter {
             return;
           }
         }
-        const product = this.idArray.find((p) => p.vin === vin || p.id === this.vin2id[vin]);
+        const product = this.idArray.find((p) => p.id === vin);
         if (!product) {
           this.log.warn('Ignoring remote command for unknown device ' + vin);
           return;
@@ -2411,6 +2449,7 @@ class Teslamotors extends utils.Adapter {
         }
         if (!nonVehicle) {
           let stateRes;
+          const statusPoll = ++this.drivePollSequence;
           try {
             stateRes = await this.requestFleet({
               method: 'get',
@@ -2425,6 +2464,7 @@ class Teslamotors extends utils.Adapter {
           if (stateRes && stateRes.data && stateRes.data.response) {
             const vehicleState = stateRes.data.response.state;
             if (vehicleState !== 'online') {
+              if (!this.acceptDrivePoll(vin, statusPoll)) return;
               this.stopDriveInterval(vin);
               this.log.info('Wake up ' + vin);
               if ((await this.wakeUpVehicle(vin)) === null) return;

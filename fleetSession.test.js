@@ -374,6 +374,53 @@ describe('Fleet OAuth session', () => {
     expect(clock.countTimers()).to.equal(0);
   });
 
+  it('does not recreate disabled polling timers if durable rotation fails during the first poll', async () => {
+    adapter.config.locationInterval = 30;
+    adapter.updateDevices.onFirstCall().callsFake(async () => {
+      const save = adapter.setStateAsync;
+      adapter.setStateAsync = async (...args) => {
+        if (args[0] === 'info.fleetSession') throw new Error('private-storage');
+        return save(...args);
+      };
+      expect(await adapter.refreshToken()).to.equal(false);
+    });
+    await start({});
+    expect(clock.countTimers()).to.equal(0);
+    expect(adapter.updateDevices.callCount).to.equal(1);
+    expect((await adapter.getStateAsync('info.connection')).val).to.equal(false);
+    expectSafeLogs();
+  });
+
+  it('keeps polling if the first poll finishes during a successful session write retry', async () => {
+    const retry = Promise.withResolvers();
+    const writing = Promise.withResolvers();
+    let renewal;
+    adapter.updateDevices.onFirstCall().callsFake(async () => {
+      const save = adapter.setStateAsync;
+      let failed = false;
+      adapter.setStateAsync = async (...args) => {
+        if (args[0] === 'info.fleetSession') {
+          if (!failed) {
+            failed = true;
+            throw new Error('private-storage');
+          }
+          writing.resolve();
+          await retry.promise;
+        }
+        return save(...args);
+      };
+      renewal = adapter.refreshToken();
+      await writing.promise;
+    });
+    await start({});
+    retry.resolve();
+    expect(await renewal).to.equal(true);
+    await clock.tickAsync(180000);
+    expect(adapter.updateDevices.callCount).to.equal(2);
+    expect((await adapter.getStateAsync('info.connection')).val).to.equal(true);
+    expectSafeLogs();
+  });
+
   it('does not accept an access-only token that expires while being saved', async () => {
     const { writing, release } = pauseSessionWrite(adapter);
     const accepting = adapter.acceptSession({ access_token: tokens.access_token, expires_in: 60 });
@@ -444,6 +491,73 @@ describe('Fleet OAuth session', () => {
     expect(adapter.updateDevices.callCount).to.equal(0);
     expect((await adapter.getStateAsync('info.connection')).val).to.equal(false);
     expect(clock.countTimers()).to.equal(0);
+    expectSafeLogs();
+  });
+
+  for (const result of ['success', 'temporary failure']) {
+    it(`keeps a failed rediscovery terminal when an in-flight grant ends in ${result}`, async () => {
+      delete adapter.getDeviceList;
+      adapter.subscribeStates = sinon.spy();
+      const products = Promise.withResolvers();
+      const renewal = Promise.withResolvers();
+      adapter.requestClient.onSecondCall().rejects(failure(401));
+      adapter.requestClient.onThirdCall().resolves({ data: { ...tokens, expires_in: 60 } });
+      adapter.requestClient.onCall(3).returns(products.promise);
+      adapter.requestClient.onCall(4).returns(renewal.promise);
+      await start({});
+      await clock.tickAsync(60000);
+      expect(grants()).to.deep.equal(['authorization_code', null, 'refresh_token', null, 'refresh_token']);
+      products.reject(failure(503));
+      await clock.tickAsync(1);
+      if (result === 'success') renewal.resolve({ data: { ...tokens, refresh_token: 'private-late' } });
+      else renewal.reject(failure(503));
+      await clock.tickAsync(600000);
+      if (result === 'success') expect((await storedSession()).refresh_token).to.equal('private-late');
+      expect((await adapter.getStateAsync('info.connection')).val).to.equal(false);
+      expect(adapter.canUseFleet()).to.equal(false);
+      expect(adapter.updateDevices.callCount).to.equal(0);
+      expect(adapter.subscribeStates.callCount).to.equal(0);
+      expect(clock.countTimers()).to.equal(0);
+      expect(grants()).to.have.length(5);
+      expectSafeLogs();
+    });
+  }
+
+  it('defers discovery during OAuth backoff without consuming its only retry or canceling renewal', async () => {
+    delete adapter.getDeviceList;
+    adapter.subscribeStates = sinon.spy();
+    adapter.requestClient.onFirstCall().resolves({ data: { ...tokens, expires_in: 60 } });
+    const unavailable = failure(503);
+    unavailable.response.headers = { 'retry-after': '75' };
+    adapter.requestClient.onSecondCall().rejects(unavailable);
+    const limited = failure(429);
+    limited.response.headers = { 'retry-after': '90' };
+    adapter.requestClient.onThirdCall().rejects(limited);
+    adapter.requestClient.onCall(4).resolves({ data: { response: [] } });
+    await start({});
+    await clock.tickAsync(119999);
+    expect(grants()).to.deep.equal(['authorization_code', null, 'refresh_token']);
+    expect((await adapter.getStateAsync('info.connection')).val).to.equal(false);
+    await clock.tickAsync(1);
+    expect(grants()).to.deep.equal(['authorization_code', null, 'refresh_token', 'refresh_token', null]);
+    expect(adapter.updateDevices.callCount).to.equal(1);
+    expect(adapter.subscribeStates.callCount).to.equal(1);
+    expect((await adapter.getStateAsync('info.connection')).val).to.equal(true);
+    expectSafeLogs();
+  });
+
+  it('does not claim connection on proactive renewal while a discovery retry is pending', async () => {
+    delete adapter.getDeviceList;
+    adapter.requestClient.onFirstCall().resolves({ data: { ...tokens, expires_in: 60 } });
+    adapter.requestClient.onSecondCall().rejects(failure(503));
+    adapter.requestClient.onCall(3).resolves({ data: { response: [] } });
+    await start({});
+    await clock.tickAsync(59999);
+    expect(grants()).to.deep.equal(['authorization_code', null, 'refresh_token']);
+    expect((await adapter.getStateAsync('info.connection')).val).to.equal(false);
+    await clock.tickAsync(1);
+    expect(adapter.updateDevices.callCount).to.equal(1);
+    expect((await adapter.getStateAsync('info.connection')).val).to.equal(true);
     expectSafeLogs();
   });
 
@@ -639,7 +753,6 @@ describe('Fleet work across session expiry and unload', () => {
       clearInterval: clock.clearInterval,
       requestClient: request,
       idArray: [vehicle],
-      vin2id: { A: 'A' },
       vehicleCommandProtocolRequired: { A: false },
     });
     adapter.json2iob.parse = sinon.spy();
