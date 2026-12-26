@@ -371,6 +371,47 @@ describe('Fleet OAuth session', () => {
     expect((await adapter.getStateAsync('info.connection')).val).to.equal(true);
   });
 
+  it('does not loop through grants and discovery if products keeps rejecting fresh tokens', async () => {
+    delete adapter.getDeviceList;
+    adapter.config.intervalNormal = 0;
+    adapter.requestClient.callsFake(async ({ url }) => {
+      if (url.endsWith('/products')) throw failure(401);
+      return { data: { ...tokens } };
+    });
+    await start({});
+    await clock.tickAsync(600000);
+    expect(grants()).to.deep.equal(['authorization_code', null, 'refresh_token', null]);
+    expect(adapter.updateDevices.callCount).to.equal(0);
+    expect((await adapter.getStateAsync('info.connection')).val).to.equal(false);
+    expect((await storedSession()).refresh_token).to.equal(tokens.refresh_token);
+    expect(clock.countTimers()).to.equal(0);
+    expectSafeLogs();
+  });
+
+  it('retries a late products 401 once with the already renewed session', async () => {
+    delete adapter.getDeviceList;
+    const sent = Promise.withResolvers();
+    const response = Promise.withResolvers();
+    adapter.requestClient.onSecondCall().callsFake(() => {
+      sent.resolve();
+      return response.promise;
+    });
+    adapter.requestClient.onThirdCall().resolves({ data: { ...tokens, access_token: 'renewed' } });
+    adapter.requestClient.onCall(3).resolves({ data: { response: [] } });
+    const ready = start({});
+    await sent.promise;
+    await adapter.refreshToken();
+    response.reject(failure(401));
+    await ready;
+    await clock.tickAsync(60000);
+    expect(grants()).to.deep.equal(['authorization_code', null, 'refresh_token', null]);
+    expect(adapter.requestClient.lastCall.args[0].url).to.match(/\/products$/);
+    expect(adapter.requestClient.lastCall.args[0].headers.Authorization).to.equal('Bearer renewed');
+    expect(adapter.updateDevices.callCount).to.equal(1);
+    expect((await adapter.getStateAsync('info.connection')).val).to.equal(true);
+    expectSafeLogs();
+  });
+
   it('does not turn short expiries into a tight refresh loop', async () => {
     adapter.requestClient.resolves({ data: { ...tokens, expires_in: 120 } });
     await start({});
