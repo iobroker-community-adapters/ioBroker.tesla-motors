@@ -1,8 +1,21 @@
 {
   "common": {
     "name": "tesla-motors",
-    "version": "3.2.2",
+    "version": "3.3.0",
     "news": {
+      "3.3.0": {
+        "en": "Requires Node.js >=22.19.0. Improved Fleet sessions, schedules, vehicle commands and telemetry.",
+        "de": "Erfordert Node.js >=22.19.0. Fleet-Sitzungen, Zeitpläne, Fahrzeugbefehle und Telemetrie verbessert.",
+        "ru": "Требуется Node.js >=22.19.0. Улучшены сеансы Fleet, расписания, команды автомобиля и телеметрия.",
+        "pt": "Requer Node.js >=22.19.0. Melhorias nas sessões Fleet, horários, comandos do veículo e telemetria.",
+        "nl": "Vereist Node.js >=22.19.0. Fleet-sessies, schema’s, voertuigopdrachten en telemetrie verbeterd.",
+        "fr": "Nécessite Node.js >=22.19.0. Amélioration des sessions Fleet, des horaires, des commandes du véhicule et de la télémétrie.",
+        "it": "Richiede Node.js >=22.19.0. Migliorati sessioni Fleet, programmi, comandi del veicolo e telemetria.",
+        "es": "Requiere Node.js >=22.19.0. Mejoras en sesiones Fleet, horarios, comandos del vehículo y telemetría.",
+        "pl": "Wymaga Node.js >=22.19.0. Ulepszono sesje Fleet, harmonogramy, polecenia pojazdu i telemetrię.",
+        "uk": "Потрібен Node.js >=22.19.0. Поліпшено сеанси Fleet, розклади, команди автомобіля й телеметрію.",
+        "zh-cn": "需要 Node.js >=22.19.0。改进了 Fleet 会话、计划、车辆命令和遥测。"
+      },
       "3.2.2": {
         "en": "Fix the Virtual Key QR code so it encodes the resolved URL instead of the literal placeholder.",
         "de": "Virtual-Key-QR-Code korrigiert, sodass er die aufgelöste URL statt des wörtlichen Platzhalters kodiert.",
