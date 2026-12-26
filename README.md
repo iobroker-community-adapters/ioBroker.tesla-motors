@@ -344,6 +344,8 @@ Diagnostic states are available under `tesla-motors.0.info.*`:
 
 ## Changelog
 ### **WORK IN PROGRESS**
+
+### 3.3.0 (2026-12-26)
 - (copilot) Adapter requires node.js >= 22.19.0 now
 - (ChrMaass) Avoid empty or overlapping Fleet token refreshes and keep the session on temporary errors. Never retry a used Code URL or log OAuth credentials.
 - (ChrMaass) Stop pending Fleet polls, wake-ups and command follow-ups when the session expires or the adapter shuts down.
