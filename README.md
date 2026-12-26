@@ -80,6 +80,11 @@ The Virtual Key is required to send commands to your vehicle (lock/unlock, clima
 
 Remote commands are available under `tesla-motors.0.<VIN>.remote`.
 
+`force_update` refreshes only the selected vehicle. The same request includes
+location data when permitted and not excluded. After a command, the adapter
+refreshes only the affected vehicle or energy site. Dedicated location polls
+skip energy sites and wall connectors.
+
 Supported commands include:
 
 - **Lock/Unlock**: `door_lock`, `door_unlock`

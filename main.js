@@ -49,6 +49,7 @@ class Teslamotors extends utils.Adapter {
     this.lastActive = {};
     this.lastChargeHistory = {};
     this.updateIntervalDrive = {};
+    this.refreshTimeouts = new Map();
     this.idArray = [];
 
     // Per-energy-site set of URL paths Tesla rejected with 403/missing scopes.
@@ -869,12 +870,14 @@ class Teslamotors extends utils.Adapter {
 
 
   /**
-   * Update all devices via Fleet API.
+   * Update all devices or a single remote command target via Fleet API.
    * Vehicles: Free state check before expensive vehicle_data call (like HA coordinator.py:101-107).
    * Energy Sites: live_status, site_info, calendar_history (like HA coordinator.py:175-181).
    */
-  async updateDevices(forceUpdate, location = false) {
-    this.log.debug('updateDevices start (forceUpdate=' + forceUpdate + ', location=' + location + ', devices=' + this.idArray.length + ')');
+  async updateDevices(forceUpdate, location = false, target) {
+    // Recheck the current product list in case it changed during the command delay.
+    const products = target ? this.idArray.filter((product) => product.id === target.id) : this.idArray;
+    this.log.debug('updateDevices start (forceUpdate=' + forceUpdate + ', location=' + location + ', devices=' + products.length + ')');
     const fleetBase = this.getFleetApiBaseUrl();
 
     const energySiteArray = [
@@ -924,7 +927,7 @@ class Teslamotors extends utils.Adapter {
       },
     ];
 
-    for (const product of this.idArray) {
+    for (const product of products) {
       try {
         if (product.type === 'vehicle') {
           if (this.isTelemetryEnabled()) {
@@ -932,7 +935,7 @@ class Teslamotors extends utils.Adapter {
           } else {
             await this.updateVehicle(product, forceUpdate, location);
           }
-        } else {
+        } else if (!location) {
           const currentArray = product.type === 'wall_connector' ? wallboxArray : energySiteArray;
           await this.updateEnergyDevice(product, currentArray);
         }
@@ -2150,7 +2153,8 @@ class Teslamotors extends utils.Adapter {
         this.clearInterval(this.updateIntervalDrive[element]);
       });
       this.updateInterval && this.clearInterval(this.updateInterval);
-      this.refreshTimeout && this.clearTimeout(this.refreshTimeout);
+      for (const timeout of this.refreshTimeouts.values()) this.clearTimeout(timeout);
+      this.refreshTimeouts.clear();
       this.reLoginTimeout && this.clearTimeout(this.reLoginTimeout);
       this.refreshTokenTimeout && this.clearTimeout(this.refreshTokenTimeout);
       this.locationInterval && this.clearInterval(this.locationInterval);
@@ -2181,27 +2185,31 @@ class Teslamotors extends utils.Adapter {
         }
         const vin = id.split('.')[2];
         let productId = this.vin2id[vin];
+        const product = this.idArray.find((p) => p.vin === vin || p.id === productId);
+        if (!product) {
+          this.log.warn('Ignoring remote command for unknown device ' + vin);
+          return;
+        }
 
         let command = id.split('.')[4];
         const action = command.split('-')[1];
         command = command.split('-')[0];
         if (command === 'force_update') {
-          this.updateDevices(true);
-          this.updateDevices(true, true);
+          // A full update already includes location_data when permitted.
+          await this.updateDevices(true, false, product);
           return;
         }
 
         // Determine if this is a vehicle or energy device
-        const product = this.idArray.find((p) => p.vin === vin || p.id === productId);
         let nonVehicle = false;
-        if (product && product.type !== 'vehicle') {
+        if (product.type !== 'vehicle') {
           // Energy site: use energy_site_id
           const productIdState = await this.getStateAsync(vin + '.energy_site_id');
           if (productIdState) {
             productId = productIdState.val;
             nonVehicle = true;
           }
-        } else if (product && product.type === 'vehicle') {
+        } else {
           // Vehicle: wake up if needed
           productId = vin; // Fleet API uses VIN
           const stateRes = await this.requestClient({
@@ -2219,10 +2227,13 @@ class Teslamotors extends utils.Adapter {
           }
         }
         await this.sendCommand(productId, command, action, state.val, nonVehicle).catch(() => {});
-        this.clearTimeout(this.refreshTimeout);
-        this.refreshTimeout = this.setTimeout(async () => {
-          await this.updateDevices(true);
+        const pending = this.refreshTimeouts.get(vin);
+        if (pending) this.clearTimeout(pending);
+        const timeout = this.setTimeout(async () => {
+          this.refreshTimeouts.delete(vin);
+          await this.updateDevices(true, false, product);
         }, 5 * 1000);
+        this.refreshTimeouts.set(vin, timeout);
       } else {
         if (id.indexOf('.remote.') !== -1) {
           return;
