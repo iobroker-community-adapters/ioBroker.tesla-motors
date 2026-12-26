@@ -75,6 +75,20 @@ describe('Fleet OAuth session', () => {
     return JSON.parse((await adapter.getStateAsync('info.fleetSession')).val);
   }
 
+  function pauseSessionWrite() {
+    const writing = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    const save = adapter.setStateAsync;
+    adapter.setStateAsync = async (...args) => {
+      if (args[0] === 'info.fleetSession') {
+        writing.resolve();
+        await release.promise;
+      }
+      return save(...args);
+    };
+    return { writing: writing.promise, release: release.resolve };
+  }
+
   async function restart() {
     expectSafeLogs();
     await adapter.onUnload(() => {});
@@ -115,6 +129,64 @@ describe('Fleet OAuth session', () => {
     await adapter.onUnload(() => {});
     expect((await adapter.getStateAsync('info.fleetSession'))?.val).not.to.equal('{}');
     expect(grants()).to.deep.equal([]);
+  });
+
+  it('does not persist a failed reservation of an unused Code URL on unload', async () => {
+    await adapter.setStateAsync('info.fleetSession', '{}', true);
+    const save = adapter.setStateAsync;
+    let fail = true;
+    adapter.setStateAsync = async (...args) => {
+      if (fail && args[0] === 'info.fleetSession') {
+        fail = false;
+        throw new Error('private-storage-error');
+      }
+      return save(...args);
+    };
+    await adapter.onReady();
+    expect(grants()).to.deep.equal([]);
+    expect(adapter.session).to.deep.equal({});
+    await restart();
+    expect(grants()).to.deep.equal(['authorization_code']);
+    expect(await storedSession()).to.include(tokens);
+  });
+
+  it('releases the Code URL if shutdown interrupts the reservation before sending it', async () => {
+    const { writing, release } = pauseSessionWrite();
+    const ready = adapter.onReady();
+    await writing;
+    const unloading = adapter.onUnload(() => {});
+    release();
+    await Promise.all([ready, unloading]);
+    expect(grants()).to.deep.equal([]);
+    expect((await adapter.getStateAsync('info.fleetSession')).val).to.equal('');
+  });
+
+  it('waits for initial login and session persistence before finishing unload', async () => {
+    const sent = Promise.withResolvers();
+    const response = Promise.withResolvers();
+    adapter.requestClient.callsFake(() => {
+      sent.resolve();
+      return response.promise;
+    });
+    const ready = start({});
+    await sent.promise;
+    const { writing, release } = pauseSessionWrite();
+    const finished = sinon.spy();
+    const unloading = adapter.onUnload(finished);
+    await clock.tickAsync(1);
+    expect(finished.callCount).to.equal(0);
+    response.resolve({ data: { ...tokens } });
+    await writing;
+    await clock.tickAsync(1);
+    expect(finished.callCount).to.equal(0);
+    release();
+    await Promise.all([ready, unloading]);
+    expect(finished.callCount).to.equal(1);
+    expect(await storedSession()).to.include(tokens);
+    expect((await adapter.getStateAsync('info.connection')).val).to.equal(false);
+    expect(adapter.getDeviceList.callCount).to.equal(0);
+    expect(clock.countTimers()).to.equal(0);
+    expect(grants()).to.deep.equal(['authorization_code']);
   });
 
   it('migrates a valid legacy session and saves the replacement instead of exchanging the Code URL', async () => {
@@ -166,6 +238,22 @@ describe('Fleet OAuth session', () => {
     });
   }
 
+  it('marks an access-only session disconnected at expiry even with polling disabled', async () => {
+    adapter.config.intervalNormal = 0;
+    adapter.requestClient.resolves({ data: { access_token: tokens.access_token, expires_in: 60 } });
+    const refresh = sinon.spy(adapter, 'refreshToken');
+    await start({});
+    await clock.tickAsync(59999);
+    expect((await adapter.getStateAsync('info.connection')).val).to.equal(true);
+    await clock.tickAsync(1);
+    expect((await adapter.getStateAsync('info.connection')).val).to.equal(false);
+    expect(adapter.session.access_token).to.equal(undefined);
+    expect(adapter.updateDevices.callCount).to.equal(0);
+    expect(refresh.callCount).to.equal(0);
+    expect(clock.countTimers()).to.equal(0);
+    expect(grants()).to.deep.equal(['authorization_code']);
+  });
+
   it('coalesces 401s with an overlapping refresh and persists the rotated token before another grant', async () => {
     await start({});
     const request = Promise.withResolvers();
@@ -194,20 +282,11 @@ describe('Fleet OAuth session', () => {
 
   it('keeps the refresh locked while the rotated token is being saved', async () => {
     await start(tokens);
-    const writing = Promise.withResolvers();
-    const release = Promise.withResolvers();
-    const save = adapter.setStateAsync;
-    adapter.setStateAsync = async (...args) => {
-      if (args[0] === 'info.fleetSession') {
-        writing.resolve();
-        await release.promise;
-      }
-      return save(...args);
-    };
+    const { writing, release } = pauseSessionWrite();
     const first = adapter.refreshToken();
-    await writing.promise;
+    await writing;
     const second = adapter.refreshToken();
-    release.resolve();
+    release();
     await Promise.all([first, second]);
     expect(grants()).to.deep.equal(['refresh_token', 'refresh_token']);
   });

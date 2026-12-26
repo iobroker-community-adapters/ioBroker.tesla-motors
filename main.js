@@ -50,9 +50,9 @@ class Teslamotors extends utils.Adapter {
 
     this.session = {};
     this.sessionSavePending = false;
-    this.refreshInProgress = null;
+    this.grantInProgress = null;
     this.refreshTokenTimeout = null;
-    this.refreshTokenExpiry = null;
+    this.tokenExpiry = null;
     this.unloading = false;
     this.updateInterval = null;
     this.sleepTimes = {};
@@ -295,7 +295,8 @@ class Teslamotors extends utils.Adapter {
 
   async saveSession() {
     try {
-      await this.setStateAsync('info.fleetSession', JSON.stringify(this.session), true);
+      const state = Object.keys(this.session).length ? JSON.stringify(this.session) : '';
+      await this.setStateAsync('info.fleetSession', state, true);
       this.sessionSavePending = false;
       return true;
     } catch {
@@ -497,11 +498,22 @@ class Teslamotors extends utils.Adapter {
       this.log.error('Invalid Code URL. Generate a new Auth Link and copy the complete callback URL.');
       return false;
     }
+    return this.runTokenGrant(() => this.exchangeCode(code));
+  }
 
+  async exchangeCode(code) {
     // The provider may consume the code even if the response never reaches
     // us. Persist a non-secret marker before sending it, also across restarts.
     this.session = { reauthorizationRequired: true };
-    if (!(await this.saveSession()) || this.unloading) return false;
+    const reserved = await this.saveSession();
+    if (!reserved || this.unloading) {
+      // No request was sent. Undo a completed reservation, and never retry
+      // a failed reservation as a pending session write during unload.
+      this.session = {};
+      this.sessionSavePending = false;
+      if (reserved) await this.saveSession();
+      return false;
+    }
 
     let data;
     try {
@@ -542,17 +554,21 @@ class Teslamotors extends utils.Adapter {
     if (this.unloading) return false;
     this.parseJwtToken(session.access_token);
     this.setState('info.connection', true, true);
-    if (hasToken(session.refresh_token)) {
-      const lifetime = Number(session.expires_in);
-      // Recompute after each grant. Avoid negative or overflowing Node timers.
-      const seconds = Number.isFinite(lifetime) && lifetime > 0 ? Math.max(10, lifetime / 2, lifetime - 200) : 3000;
-      this.refreshTokenExpiry = this.setTimeout(() => {
-        this.refreshTokenExpiry = null;
-        this.refreshToken();
-      }, Math.min(2147483647, seconds * 1000));
-    } else {
+    const renewable = hasToken(session.refresh_token);
+    if (!renewable) {
       this.log.warn('Tesla did not return a refresh token. Automatic renewal is disabled. ' + REAUTHORIZE);
     }
+    // An access-only session expires even if polling is disabled and no 401 arrives.
+    const lifetime = Number(session.expires_in);
+    let seconds = 3000;
+    if (Number.isFinite(lifetime) && lifetime > 0) {
+      seconds = renewable ? Math.max(10, lifetime / 2, lifetime - 200) : lifetime;
+    }
+    this.tokenExpiry = this.setTimeout(() => {
+      this.tokenExpiry = null;
+      if (renewable) this.refreshToken();
+      else this.expireAccessToken();
+    }, Math.min(2147483647, seconds * 1000));
     return true;
   }
 
@@ -1561,29 +1577,40 @@ class Teslamotors extends utils.Adapter {
 
   clearTokenTimers() {
     if (this.refreshTokenTimeout) this.clearTimeout(this.refreshTokenTimeout);
-    if (this.refreshTokenExpiry) this.clearTimeout(this.refreshTokenExpiry);
+    if (this.tokenExpiry) this.clearTimeout(this.tokenExpiry);
     this.refreshTokenTimeout = null;
-    this.refreshTokenExpiry = null;
+    this.tokenExpiry = null;
+  }
+
+  expireAccessToken() {
+    this.clearTokenTimers();
+    this.session = { reauthorizationRequired: true };
+    this.setState('info.connection', false, true);
   }
 
   /**
-   * Startup, expiry and 401 handling must share one request and state write:
-   * a second simultaneous grant would consume the same single-use token.
+   * Keep the whole grant, including persistence, in flight for both initial
+   * login and refresh. Concurrent callers and unload await the same result.
    */
+  async runTokenGrant(exchange) {
+    if (this.grantInProgress) return this.grantInProgress;
+    if (this.unloading) return false;
+    this.clearTokenTimers();
+    this.grantInProgress = exchange();
+    try {
+      return await this.grantInProgress;
+    } finally {
+      this.grantInProgress = null;
+    }
+  }
+
   async refreshToken(firstStart = false) {
-    if (this.refreshInProgress) return this.refreshInProgress;
-    if (this.unloading || !hasToken(this.session.refresh_token)) return false;
+    if (!hasToken(this.session.refresh_token)) return false;
     if (!this.config.clientId) {
       this.log.error('clientId is required for token refresh');
       return false;
     }
-    this.clearTokenTimers();
-    this.refreshInProgress = this.refreshSession(firstStart);
-    try {
-      return await this.refreshInProgress;
-    } finally {
-      this.refreshInProgress = null;
-    }
+    return this.runTokenGrant(() => this.refreshSession(firstStart));
   }
 
   async refreshSession(firstStart) {
@@ -1632,10 +1659,9 @@ class Teslamotors extends utils.Adapter {
    * Schedule a token refresh in 30 seconds (deduped).
    */
   scheduleTokenRefresh() {
-    if (this.unloading || this.refreshInProgress || this.refreshTokenTimeout) return;
+    if (this.unloading || this.grantInProgress || this.refreshTokenTimeout) return;
     if (!hasToken(this.session.refresh_token)) {
-      delete this.session.access_token;
-      this.setState('info.connection', false, true);
+      this.expireAccessToken();
       return;
     }
     this.log.info('Received 401 error. Refresh Token in 30 seconds');
@@ -2201,15 +2227,14 @@ class Teslamotors extends utils.Adapter {
       this.updateInterval && this.clearInterval(this.updateInterval);
       this.refreshTimeout && this.clearTimeout(this.refreshTimeout);
       this.locationInterval && this.clearInterval(this.locationInterval);
+      if (this.grantInProgress) await this.grantInProgress;
+      // Login and refresh save immediately. Never overwrite the state with
+      // an empty or stale session just because the adapter is stopping.
+      if (this.sessionSavePending) await this.saveSession();
       if (this.telemetryManager) {
         await this.telemetryManager.stop();
       }
       await this.setStateAsync('info.telemetryConnected', false, true);
-      // Allow an in-flight rotation to persist its replacement before exit.
-      if (this.refreshInProgress) await this.refreshInProgress;
-      // Login and refresh save immediately. Never overwrite the state with
-      // an empty or stale session just because the adapter is stopping.
-      if (this.sessionSavePending) await this.saveSession();
       callback();
     } catch (_e) {
       callback();
