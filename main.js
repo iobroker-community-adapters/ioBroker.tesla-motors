@@ -546,11 +546,11 @@ class Teslamotors extends utils.Adapter {
         this.idArray = [];
         this.log.info(`Found ${res.data.response.length} devices`);
         for (const device of res.data.response) {
-          const id = device.vin || device.id;
           if (!device.id && !device.vin) {
             this.log.info('No ID found for device ' + JSON.stringify(device));
             continue;
           }
+          const id = String(device.vin || device.id);
           if (isExcluded(this.config.excludeDeviceList, id)) {
             this.log.info('Skip device ' + id);
             continue;
@@ -627,7 +627,7 @@ class Teslamotors extends utils.Adapter {
               this.log.warn('No energy_site_id found for device ' + JSON.stringify(device));
               continue;
             }
-            const deviceId = device.id_s || device.id;
+            const deviceId = String(device.id_s || device.id);
             this.vin2id[id] = deviceId;
             this.id2vin[deviceId] = id;
             this.idArray.push({
