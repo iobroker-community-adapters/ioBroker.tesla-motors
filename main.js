@@ -3,7 +3,7 @@
 const utils = require('@iobroker/adapter-core');
 const axios = require('axios').default;
 const qs = require('qs');
-const { initializeSchedule } = require('./lib/schedule');
+const { initializeRemote } = require('./lib/schedule');
 const Json2iob = require('./lib/json2iob');
 const { loadProtos, TeslaCommandSigner, parseECKeyFromPem } = require('./lib/teslaSign');
 const { FleetTelemetryManager } = require('./lib/fleetTelemetry');
@@ -732,20 +732,7 @@ class Teslamotors extends utils.Adapter {
             ];
           }
           for (const remote of remoteArray) {
-            await this.setObjectNotExistsAsync(id + '.remote.' + remote.command, {
-              type: 'state',
-              common: {
-                name: remote.name || '',
-                type: /** @type {ioBroker.CommonType} */ (remote.type || 'boolean'),
-                role: remote.role || 'button',
-                write: true,
-                read: true,
-              },
-              native: {},
-            });
-            if (remote.role === 'json') {
-              await initializeSchedule(this, id + '.remote.' + remote.command, remote.command);
-            }
+            await initializeRemote(this, id + '.remote.' + remote.command, remote);
           }
           this.delObjectAsync(
             this.name + '.' + this.instance + '.' + id + '.remote.set_scheduled_charging-scheduled_charging',

@@ -1,9 +1,33 @@
 'use strict';
 
 const { expect } = require('chai');
-const { initializeSchedule } = require('./lib/schedule');
+const { initializeSchedule, initializeRemote } = require('./lib/schedule');
 
 describe('Schedule discovery', () => {
+  it('skips a failed read without writing defaults or losing subsequent remotes', async () => {
+    const warnings = [];
+    const created = [];
+    const writes = [];
+    const adapter = {
+      log: { warn: message => warnings.push(message) },
+      setObjectNotExistsAsync: async id => created.push(id),
+      getObjectAsync: async () => ({ common: { type: 'string', role: 'json' } }),
+      getStateAsync: async () => {
+        throw new Error('read failed');
+      },
+      setStateAsync: async id => writes.push(id),
+    };
+    await initializeRemote(adapter, 'first.remote.set_scheduled_charging', {
+      command: 'set_scheduled_charging',
+      type: 'string',
+      role: 'json',
+    });
+    await initializeRemote(adapter, 'second.remote.charge_start', { command: 'charge_start' });
+    expect(created).to.deep.equal(['first.remote.set_scheduled_charging', 'second.remote.charge_start']);
+    expect(writes).to.be.empty;
+    expect(warnings).to.deep.equal(['Failed to initialize remote set_scheduled_charging: read failed']);
+  });
+
   for (const command of ['set_scheduled_charging', 'set_scheduled_departure']) {
     const id = `car.remote.${command}`;
     it(`preserves ${command} even when unacknowledged`, async () => {
