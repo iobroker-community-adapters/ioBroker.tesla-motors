@@ -546,6 +546,32 @@ describe('Fleet OAuth session', () => {
     expectSafeLogs();
   });
 
+  it('binds the discovery retry after a pending session write crosses the old access deadline', async () => {
+    delete adapter.getDeviceList;
+    adapter.subscribeStates = sinon.spy();
+    const grant = Promise.withResolvers();
+    adapter.requestClient.onFirstCall().resolves({ data: { ...tokens, expires_in: 61 } });
+    adapter.requestClient.onSecondCall().rejects(failure(503));
+    adapter.requestClient.onThirdCall().returns(grant.promise);
+    adapter.requestClient.onCall(3).resolves({ data: { response: [] } });
+    await start({});
+    const { writing, release } = pauseSessionWrite(adapter);
+    await clock.tickAsync(59500);
+    grant.resolve({ data: { ...tokens, access_token: 'renewed' } });
+    await writing;
+    await clock.tickAsync(2000);
+    expect(grants()).to.deep.equal(['authorization_code', null, 'refresh_token']);
+    expect((await adapter.getStateAsync('info.connection')).val).to.equal(false);
+    release();
+    await clock.tickAsync(1);
+    expect(grants()).to.deep.equal(['authorization_code', null, 'refresh_token', null]);
+    expect(adapter.requestClient.lastCall.args[0].headers.Authorization).to.equal('Bearer renewed');
+    expect(adapter.subscribeStates.callCount).to.equal(1);
+    expect(adapter.updateDevices.callCount).to.equal(1);
+    expect((await adapter.getStateAsync('info.connection')).val).to.equal(true);
+    expectSafeLogs();
+  });
+
   it('does not claim connection on proactive renewal while a discovery retry is pending', async () => {
     delete adapter.getDeviceList;
     adapter.requestClient.onFirstCall().resolves({ data: { ...tokens, expires_in: 60 } });

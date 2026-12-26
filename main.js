@@ -96,6 +96,7 @@ class Teslamotors extends utils.Adapter {
     this.updateIntervalDrive = {};
     this.drivePollSequence = 0;
     this.lastDrivePoll = new Map();
+    this.pendingDriveWrites = new Map();
     this.refreshTimeouts = new Map();
     this.pollOrder = new FleetPollOrder();
     this.idArray = [];
@@ -478,6 +479,10 @@ class Teslamotors extends utils.Adapter {
   // A token may expire during startup, or /products may reject it. Resume
   // discovery once after renewal, before subscribing or installing intervals.
   async initializeFleet() {
+    // Bind discovery to the durable session, not to the generation that may
+    // expire while a proactive renewal is still being stored.
+    const renewal = this.grantInProgress || this.pendingSessionSave;
+    if (renewal) await renewal;
     if (this.fleetStopped()) return;
     // A discovery timer can fire during OAuth backoff. Preserve the pending
     // renewal and count only attempts that actually reach discovery.
@@ -1424,7 +1429,17 @@ class Teslamotors extends utils.Adapter {
         }
       }
 
-      this.json2iob.parse(vin, data);
+      // Apply the gear immediately: a slow unrelated state write must not
+      // delay stopping the paid drive interval on Park.
+      if (drivePoll && this.lastDrivePoll.get(vin) === drivePoll) {
+        if (this.config.intervalDrive > 0 && this.isDriving(data)) {
+          this.updateIntervalDrive[vin] ??= this.setInterval(() => this.updateDrive(vin), this.config.intervalDrive * 1000);
+        } else {
+          this.stopDriveInterval(vin);
+        }
+      }
+      await this.parseVehicleData(vin, data, generation);
+      if (!this.canUseFleet(generation)) return;
       this.log.debug(vin + ' vehicle_data parsed to ioBroker objects');
       await this.setTelemetryDiagnosticState('info.telemetryLastVehicleDataSync', {
         vin,
@@ -1436,15 +1451,6 @@ class Teslamotors extends utils.Adapter {
       });
 
       if (!this.canUseFleet(generation)) return;
-      // Location-only replies can contain drive_state coordinates without a gear.
-      if (drivePoll && this.lastDrivePoll.get(vin) === drivePoll) {
-        if (this.config.intervalDrive > 0 && this.isDriving(data)) {
-          this.updateIntervalDrive[vin] ??= this.setInterval(() => this.updateDrive(vin), this.config.intervalDrive * 1000);
-        } else {
-          this.stopDriveInterval(vin);
-        }
-      }
-
       // Sleep management based on activity (like HA coordinator.py:130-146)
       if (data.charge_state && data.vehicle_state) {
         const isActive =
@@ -1617,6 +1623,25 @@ class Teslamotors extends utils.Adapter {
     return true;
   }
 
+  // Json2iob traverses each payload asynchronously. Reserve the drive branch
+  // on receipt, so an older write cannot overtake the next accepted gear.
+  // Other vehicles and unrelated fields must not wait on this queue.
+  async parseVehicleData(vin, data, generation) {
+    if (!Object.hasOwn(data, 'drive_state')) return this.json2iob.parse(vin, data);
+    const { drive_state, ...other } = data;
+    const write = () => {
+      if (this.canUseFleet(generation)) return this.json2iob.parse(vin, { drive_state });
+    };
+    const previous = this.pendingDriveWrites.get(vin) || Promise.resolve();
+    const pending = previous.then(write, write);
+    this.pendingDriveWrites.set(vin, pending);
+    const done = pending.finally(() => {
+      if (this.pendingDriveWrites.get(vin) === pending) this.pendingDriveWrites.delete(vin);
+    });
+    if (!Object.keys(other).length) return done;
+    await Promise.all([done, this.json2iob.parse(vin, other)]);
+  }
+
   stopDriveInterval(vin) {
     const interval = this.updateIntervalDrive[vin];
     if (!interval) return;
@@ -1645,7 +1670,7 @@ class Teslamotors extends utils.Adapter {
       if (!this.isDriving(data)) this.stopDriveInterval(vin);
       if (!data) return;
       removeVehicleTokens(data);
-      this.json2iob.parse(vin, data);
+      await this.parseVehicleData(vin, data, generation);
     } catch (error) {
       if (!isCurrent() || error.response?.status === 401) return;
       if (error.response && (error.response.status >= 500 || error.response.status === 408)) {

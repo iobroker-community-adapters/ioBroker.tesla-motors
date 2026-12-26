@@ -409,6 +409,68 @@ describe('Fleet API polling', () => {
       }
     });
 
+    for (const blocked of ['charge_state.battery_level', 'drive_state.shift_state', 'drive_state.timestamp']) {
+      it(`persists the latest gear and timestamp when a real parser write to ${blocked} is slow`, async () => {
+        await normalPoll();
+        const Json2iob = require('./lib/json2iob');
+        adapter.json2iob = new Json2iob(adapter);
+        adapter.setObjectNotExistsAsync = async () => {};
+        adapter.extendObjectAsync = async () => {};
+        const writes = new Map();
+        const started = Promise.withResolvers();
+        const release = Promise.withResolvers();
+        let paused = false;
+        adapter.setStateAsync = async (id, value) => {
+          if (!paused && id === `A.${blocked}`) {
+            paused = true;
+            started.resolve();
+            await release.promise;
+          }
+          writes.set(id, value);
+        };
+        vehicleData.A = { charge_state: { battery_level: 52 }, drive_state: { shift_state: 'D', timestamp: 10900 } };
+        const regular = adapter.updateVehicle({ vin: 'A' }, false, false);
+        await started.promise;
+        vehicleData.A = { drive_state: { shift_state: 'P', timestamp: 11000 } };
+        await clock.tickAsync(1000);
+        expect(adapter.updateIntervalDrive.A).to.equal(undefined);
+        // A slow unrelated reading must not delay the drive-only update.
+        if (blocked.startsWith('charge_state')) expect(writes.get('A.drive_state.shift_state')).to.equal('P');
+        release.resolve();
+        await regular;
+        await clock.tickAsync(300);
+        expect(writes.get('A.drive_state.shift_state')).to.equal('P');
+        expect(writes.get('A.drive_state.timestamp')).to.equal(11000);
+        expect(writes.get('A.charge_state.battery_level')).to.equal(52);
+        expect(adapter.updateIntervalDrive.A).to.equal(undefined);
+        expect(adapter.pendingDriveWrites.size).to.equal(0);
+      });
+    }
+
+    it('does not block a second VIN or start queued drive writes after unload', async () => {
+      const release = Promise.withResolvers();
+      const started = Promise.withResolvers();
+      const writes = [];
+      adapter.json2iob.parse = async (vin, data) => {
+        writes.push([vin, data.drive_state.shift_state]);
+        if (writes.length === 1) {
+          started.resolve();
+          await release.promise;
+        }
+      };
+      const first = adapter.updateDrive('A');
+      await started.promise;
+      vehicleData.A = { drive_state: { shift_state: 'P' } };
+      vehicleData.B = { drive_state: { shift_state: 'R' } };
+      const queued = adapter.updateDrive('A');
+      await adapter.updateDrive('B');
+      await adapter.onUnload(() => {});
+      release.resolve();
+      await Promise.all([first, queued]);
+      expect(writes).to.deep.equal([['A', 'D'], ['B', 'R']]);
+      expect(adapter.pendingDriveWrites.size).to.equal(0);
+    });
+
     for (const newer of ['fast gear', 'sleep status']) {
       it(`keeps unrelated data from a late regular poll without overriding a newer ${newer}`, async () => {
         await normalPoll();
