@@ -96,6 +96,12 @@ Supported commands include:
 - **Media**: `media_toggle_playback`, `media_next_track`, `media_prev_track`
 - **Other**: `flash_lights`, `honk_horn`, `trigger_homelink`, `schedule_software_update`
 
+Use `set_temps-driver_temp` or `set_temps-passenger_temp` to change one zone
+in °C. Both command protocols send two setpoints, so the adapter reads the other
+zone's last confirmed value from `climate_state`. The adapter skips the command
+if that value is missing or invalid. Wait for fresh climate data before changing
+the other zone, especially after a recent adjustment.
+
 Climate-dependent seat and steering-wheel commands, including
 `remote_auto_seat_climate_request`, require active preconditioning or Climate
 Keeper. Start climate first with `auto_conditioning_start` (or enable Climate

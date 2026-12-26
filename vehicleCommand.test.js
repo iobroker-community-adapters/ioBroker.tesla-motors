@@ -65,8 +65,8 @@ describe('Vehicle command compatibility helper', () => {
 
   it('builds payloads for legacy Fleet climate temperature updates', async () => {
     const states = {
-      'climate_state.driver_temp_setting': { val: 21 },
-      'climate_state.passenger_temp_setting': { val: 22 },
+      'climate_state.driver_temp_setting': { val: 21, ack: true },
+      'climate_state.passenger_temp_setting': { val: 22, ack: true },
     };
     const payload = await buildFleetVehicleCommandPayload('set_temps', 'driver_temp', 23, {
       readState: async (id) => states[id],

@@ -1614,7 +1614,11 @@ class Teslamotors extends utils.Adapter {
     const data = await buildFleetVehicleCommandPayload(command, action, value, {
       password: /** @type {Record<string, any>} */ (this.config).password,
       readState: (stateId) => this.getStateAsync(vin + '.' + stateId),
+    }).catch((error) => {
+      this.log.warn(`Cannot prepare Fleet command ${command} for ${vin}: ${error.message}`);
+      return null;
     });
+    if (!data) return null;
 
     this.log.info(`Sending Fleet command without Vehicle Command Protocol: ${command}${action ? '-' + action : ''} to ${vin}`);
     this.log.debug(url);
@@ -1811,8 +1815,12 @@ class Teslamotors extends utils.Adapter {
         return signer.hvacAutoOn();
       case 'auto_conditioning_stop':
         return signer.hvacAutoOff();
-      case 'set_temps':
-        return signer.setTemps(parseFloat(value) || 20);
+      case 'set_temps': {
+        const temperatures = await buildFleetVehicleCommandPayload(command, action, value, {
+          readState: (stateId) => this.getStateAsync(`${signer.vin}.${stateId}`),
+        });
+        return signer.setTemps(temperatures.driver_temp, temperatures.passenger_temp);
+      }
       case 'set_preconditioning_max':
         return signer.setPreconditioningMax(!!value);
       case 'remote_steering_wheel_heater_request':
