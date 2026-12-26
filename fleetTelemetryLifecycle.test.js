@@ -179,48 +179,89 @@ describe('Fleet Telemetry configuration lifecycle', () => {
   });
 });
 
-describe('Fleet Telemetry MQTT message listener', () => {
-  it('contains failed writes without logging secrets and processes the next queued messages', async () => {
-    const sandbox = sinon.createSandbox();
-    try {
-      const tcp = sandbox.stub(Socket.prototype, 'connect').throws('Unexpected TCP connection');
-      // Capture escaped listener rejections without turning them into process-level failures.
-      const client = new EventEmitter({ captureRejections: true });
-      const escaped = [];
-      client[captureRejectionSymbol] = error => escaped.push(error);
-      const connect = sandbox.stub(mqtt.default, 'connect').returns(client);
-      expect(mqtt.connect).to.equal(connect);
-      const warn = sinon.spy();
-      const write = sinon.stub().resolves();
-      const first = pauseCall(write);
-      const manager = new FleetTelemetryManager({
-        config: { telemetryEnabled: true, telemetryMqttBroker: 'broker.invalid', telemetryMqttTopicBase: 'tesla' },
-        log: { warn },
-        getStateAsync: async () => null,
-        setObjectNotExistsAsync: async () => {},
-        setStateAsync: async (id, state) => {
-          if (id === 'private-vin.vehicle_state.vehicle_name') await write(state.val);
-        },
-      });
-      await manager.start();
-      const send = value => client.emit('message', 'tesla/private-vin/v/VehicleName', Buffer.from(JSON.stringify(value)));
-      send('private-value');
-      await first.started;
-      send('private-value');
-      send('next');
-      await new Promise(resolve => setImmediate(resolve));
-      expect(write.callCount).to.equal(1);
-      first.fail(new Error('private-error'));
+describe('Fleet Telemetry MQTT listeners', () => {
+  const sandbox = sinon.createSandbox();
+  let tcp;
+  let client;
+  let escaped;
+  let log;
+  let setStateAsync;
+
+  beforeEach(async () => {
+    tcp = sandbox.stub(Socket.prototype, 'connect').throws('Unexpected TCP connection');
+    // Capture escaped listener rejections without turning them into process-level failures.
+    client = new EventEmitter({ captureRejections: true });
+    escaped = [];
+    client[captureRejectionSymbol] = error => escaped.push(error);
+    client.subscribe = sinon.stub().callsArg(2);
+    const connect = sandbox.stub(mqtt.default, 'connect').returns(client);
+    expect(mqtt.connect).to.equal(connect);
+    log = { info: sinon.spy(), warn: sinon.spy() };
+    setStateAsync = sinon.stub().resolves();
+    const manager = new FleetTelemetryManager({
+      config: { telemetryEnabled: true, telemetryMqttBroker: 'private-broker.invalid', telemetryMqttTopicBase: 'tesla' },
+      log,
+      getStateAsync: async () => null,
+      setObjectNotExistsAsync: async () => {},
+      setStateAsync,
+    });
+    await manager.start();
+  });
+
+  afterEach(() => {
+    sandbox.restore();
+    expect(tcp.callCount).to.equal(0);
+  });
+
+  const connected = ['info.telemetryConnected', true, true];
+  const clearError = ['info.telemetryLastError', '', true];
+  for (const [event, write] of [
+    ['connect', connected],
+    ['connect', clearError],
+    ['close', ['info.telemetryConnected', false, true]],
+    ['error', ['info.telemetryLastError', 'private-client-error', true]],
+    ['subscribe', ['info.telemetryLastError', 'private-subscription-error', true]],
+  ]) {
+    it(`contains a failed ${write[0]} write on ${event} without interrupting subscriptions`, async () => {
+      setStateAsync.withArgs(...write).rejects(new Error('private-write-error'));
+      if (event === 'subscribe') client.subscribe.onFirstCall().callsArgWith(2, new Error('private-subscription-error'));
+      if (event === 'error') client.emit('error', new Error('private-client-error'));
+      else client.emit(event === 'subscribe' ? 'connect' : event);
       await new Promise(resolve => setImmediate(resolve));
 
-      expect(tcp.callCount).to.equal(0);
+      expect(setStateAsync.calledWithExactly(...write)).to.equal(true);
       expect(escaped).to.deep.equal([]);
-      expect(warn.callCount).to.equal(1);
-      expect(warn.firstCall.args).to.have.length(1);
-      expect(warn.firstCall.args[0]).to.match(/telemetry/i).and.not.include('private-');
-      expect(write.args).to.deep.equal([['private-value'], ['private-value'], ['next']]);
-    } finally {
-      sandbox.restore();
-    }
+      if (event === 'connect' || event === 'subscribe') {
+        expect(setStateAsync.args.slice(0, 2)).to.deep.equal([connected, clearError]);
+        expect(client.subscribe.args.map(([topic]) => topic)).to.deep.equal([
+          'tesla/+/v/+', 'tesla/+/connectivity', 'tesla/+/errors/+', 'tesla/+/alerts/+/current',
+        ]);
+      }
+      expect(log.warn.args.flat().join(' ')).to.match(/diagnostic/i);
+      expect([...log.info.args, ...log.warn.args].flat().join(' ')).not.to.include('private-');
+    });
+  }
+
+  it('contains failed writes without logging secrets and processes the next queued messages', async () => {
+    const write = sinon.stub().resolves();
+    const first = pauseCall(write);
+    setStateAsync.callsFake(async (id, state) => {
+      if (id === 'private-vin.vehicle_state.vehicle_name') await write(state.val);
+    });
+    const send = value => client.emit('message', 'tesla/private-vin/v/VehicleName', Buffer.from(JSON.stringify(value)));
+    send('private-value');
+    await first.started;
+    send('private-value');
+    send('next');
+    await new Promise(resolve => setImmediate(resolve));
+    expect(write.callCount).to.equal(1);
+    first.fail(new Error('private-error'));
+    await new Promise(resolve => setImmediate(resolve));
+
+    expect(escaped).to.deep.equal([]);
+    expect(log.warn.callCount).to.equal(1);
+    expect(log.warn.firstCall.args).to.have.length(1);
+    expect(log.warn.firstCall.args[0]).to.match(/telemetry/i).and.not.include('private-');
+    expect(write.args).to.deep.equal([['private-value'], ['private-value'], ['next']]);
   });
 });
