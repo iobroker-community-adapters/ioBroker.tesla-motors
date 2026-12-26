@@ -33,6 +33,7 @@ describe('Fleet API polling', () => {
   beforeEach(() => {
     clock = sinon.useFakeTimers();
     adapter = createAdapter();
+    adapter.session.access_token = 'offline-test';
     Object.assign(adapter, { setTimeout, clearTimeout, setInterval, clearInterval });
     adapter.log = { debug() {}, info() {}, warn() {}, error: sinon.spy() };
     adapter.json2iob.parse = sinon.spy();
