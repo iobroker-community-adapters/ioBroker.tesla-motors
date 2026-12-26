@@ -3,11 +3,31 @@
 const { expect } = require('chai');
 const {
   buildFleetVehicleCommandPayload,
+  buildScheduledDepartureAction,
   getVehicleCommandProtocolRequiredFromProduct,
   isVehicleCommandProtocolUnsupportedError,
 } = require('./lib/vehicleCommand');
 
 describe('Vehicle command compatibility helper', () => {
+  it('omits disabled departure schedules independently, including for JSON input', () => {
+    const options = { enable: true, departure_time: 375, end_off_peak_time: 420, off_peak_charging_weekdays_only: true };
+    const base = { enabled: true, departureTime: 375, offPeakHoursEndTime: 420 };
+    const charging = { offPeakChargingTimes: { weekdays: {} } };
+    const climate = { preconditioningTimes: { allWeek: {} } };
+    expect(buildScheduledDepartureAction(options)).to.deep.equal({ ...base, ...charging, ...climate });
+    expect(buildScheduledDepartureAction(JSON.stringify({ ...options, preconditioning_enabled: false }))).to.deep.equal({
+      ...base,
+      ...charging,
+    });
+    expect(buildScheduledDepartureAction({ ...options, off_peak_charging_enabled: false })).to.deep.equal({
+      ...base,
+      ...climate,
+    });
+    expect(
+      buildScheduledDepartureAction({ ...options, preconditioning_enabled: false, off_peak_charging_enabled: false }),
+    ).to.deep.equal(base);
+  });
+
   it('detects whether Tesla requires the Vehicle Command Protocol from product data', () => {
     expect(getVehicleCommandProtocolRequiredFromProduct({ command_signing: 'required' })).to.equal(true);
     expect(getVehicleCommandProtocolRequiredFromProduct({ command_signing: 'not_required' })).to.equal(false);

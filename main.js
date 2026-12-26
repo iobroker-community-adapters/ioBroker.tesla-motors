@@ -14,6 +14,7 @@ const { removeVehicleTokens } = require('./lib/teslaResponse');
 const { getMissingScopesHint, isMissingScopesError } = require('./lib/oauthError');
 const {
   buildFleetVehicleCommandPayload,
+  buildScheduledDepartureAction,
   getVehicleCommandProtocolRequiredFromProduct,
   isVehicleCommandProtocolUnsupportedError,
 } = require('./lib/vehicleCommand');
@@ -1861,14 +1862,7 @@ class Teslamotors extends utils.Adapter {
         return signer.scheduledCharging(!!sc.enable, sc.time || 0);
       }
       case 'set_scheduled_departure': {
-        const sd = typeof value === 'string' ? JSON.parse(value) : value;
-        return signer.scheduledDeparture({
-          enabled: !!sd.enable,
-          departureTime: sd.departure_time || 0,
-          preconditioningTimes: sd.preconditioning_weekdays_only ? { weekdays: {} } : { allWeek: {} },
-          offPeakChargingTimes: sd.off_peak_charging_weekdays_only ? { weekdays: {} } : { allWeek: {} },
-          offPeakHoursEndTime: sd.end_off_peak_time || 0,
-        });
+        return signer.scheduledDeparture(buildScheduledDepartureAction(value));
       }
 
       // HVAC / Climate commands
