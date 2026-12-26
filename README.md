@@ -125,6 +125,19 @@ When updating from an older 2.x version, please open the adapter settings once
 and verify the Fleet API credentials, virtual key domain and optional Fleet
 Telemetry settings before starting a new Fleet Telemetry configuration.
 
+#### Charge history
+
+The adapter keeps aggregates such as `<VIN>.charge_history.total_charged`
+and removes only the Tesla app's `charging_history_graph` subtree during
+migration. If an earlier version already removed the aggregates, the adapter
+can recreate them only when the Fleet API returns data again. An empty response
+leaves existing values untouched.
+
+Check `info.telemetryLastChargeHistorySync` in either polling mode for the
+latest result (`success`, `empty`, `failed` or `skipped`). The adapter requests
+history at most once per hour per vehicle and respects `charge_history` in the
+exclude list.
+
 ### Optional Fleet Telemetry mode (MQTT bridge)
 
 Starting with the Fleet API migration, the adapter can also be used together
