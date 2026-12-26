@@ -118,6 +118,9 @@ command with `cabin comfort remote settings not enabled`.
 - **Two Domains**: DOMAIN_INFOTAINMENT (climate, charging, media) and DOMAIN_VEHICLE_SECURITY (lock, unlock, trunk)
 - **Session Management**: ECDH handshake per domain, epoch + counter based, stored in ioBroker state
 - **Token Refresh**: Automatic refresh before expiry
+- **Driving interval**: When enabled, a regular update reporting `D`, `R` or
+  `N` starts faster `drive_state` polling for that vehicle. Parking, a cleared
+  gear or an unavailable vehicle stops it until a new drive is detected.
 
 ### Admin UI and migration notes
 

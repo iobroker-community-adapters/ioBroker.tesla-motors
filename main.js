@@ -1148,6 +1148,7 @@ class Teslamotors extends utils.Adapter {
 
     // If not online, skip expensive call (like HA coordinator.py:106-107)
     if (state !== 'online') {
+      this.stopDriveInterval(vin);
       if (forceUpdate || this.config.wakeup) {
         // Wake up on first poll after start (forceUpdate) or if wakeup is configured
         this.log.debug(vin + ' is ' + state + ', waking up (forceUpdate=' + forceUpdate + ', wakeup=' + this.config.wakeup + ')');
@@ -1265,19 +1266,12 @@ class Teslamotors extends utils.Adapter {
         telemetryApiSync: !!options.telemetryApiSync,
       });
 
-      // Drive state interval management
-      if (data.drive_state) {
-        if (data.drive_state.shift_state && this.config.intervalDrive > 0) {
-          if (!this.updateIntervalDrive[vin]) {
-            this.updateIntervalDrive[vin] = this.setInterval(async () => {
-              this.updateDrive(vin);
-            }, this.config.intervalDrive * 1000);
-          }
+      // Location-only replies can contain drive_state coordinates without a gear.
+      if (endpoints.includes('drive_state')) {
+        if (this.config.intervalDrive > 0 && this.isDriving(data)) {
+          this.updateIntervalDrive[vin] ??= this.setInterval(() => this.updateDrive(vin), this.config.intervalDrive * 1000);
         } else {
-          if (this.updateIntervalDrive[vin]) {
-            this.clearInterval(this.updateIntervalDrive[vin]);
-            this.updateIntervalDrive[vin] = null;
-          }
+          this.stopDriveInterval(vin);
         }
       }
 
@@ -1479,6 +1473,18 @@ class Teslamotors extends utils.Adapter {
     }
   }
 
+  isDriving(data) {
+    // A drive_state-only response may omit the top-level vehicle state.
+    return (!data?.state || data.state === 'online') && ['D', 'R', 'N'].includes(data?.drive_state?.shift_state);
+  }
+
+  stopDriveInterval(vin) {
+    const interval = this.updateIntervalDrive[vin];
+    if (!interval) return;
+    this.clearInterval(interval);
+    delete this.updateIntervalDrive[vin];
+  }
+
   /**
    * Update drive state for a vehicle via Fleet API.
    */
@@ -1489,11 +1495,15 @@ class Teslamotors extends utils.Adapter {
         url: this.getFleetApiBaseUrl() + '/api/1/vehicles/' + vin + '/vehicle_data?endpoints=drive_state',
         headers: this.getFleetHeaders(),
       });
-      if (!res.data) return;
-      removeVehicleTokens(res.data && res.data.response);
-      this.json2iob.parse(vin, res.data.response);
+      const data = res.data?.response;
+      // A late fast-poll response must never restart an interval after sleep.
+      if (!this.isDriving(data)) this.stopDriveInterval(vin);
+      if (!data) return;
+      removeVehicleTokens(data);
+      this.json2iob.parse(vin, data);
     } catch (error) {
       if (error.response && (error.response.status >= 500 || error.response.status === 408)) {
+        if (error.response.status === 408) this.stopDriveInterval(vin);
         this.log.debug('Drive update error: ' + error.response.status);
         return;
       }
@@ -2149,9 +2159,7 @@ class Teslamotors extends utils.Adapter {
   async onUnload(callback) {
     try {
       this.setState('info.connection', false, true);
-      Object.keys(this.updateIntervalDrive).forEach((element) => {
-        this.clearInterval(this.updateIntervalDrive[element]);
-      });
+      for (const vin of Object.keys(this.updateIntervalDrive)) this.stopDriveInterval(vin);
       this.updateInterval && this.clearInterval(this.updateInterval);
       for (const timeout of this.refreshTimeouts.values()) this.clearTimeout(timeout);
       this.refreshTimeouts.clear();
@@ -2221,6 +2229,7 @@ class Teslamotors extends utils.Adapter {
           if (stateRes && stateRes.data && stateRes.data.response) {
             const vehicleState = stateRes.data.response.state;
             if (vehicleState !== 'online') {
+              this.stopDriveInterval(vin);
               this.log.info('Wake up ' + vin);
               await this.wakeUpVehicle(vin, this.getFleetHeaders(), this.getFleetApiBaseUrl());
             }

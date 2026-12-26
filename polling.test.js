@@ -28,6 +28,7 @@ describe('Fleet API polling', () => {
   let clock;
   let requests;
   let states;
+  let vehicleData;
 
   beforeEach(() => {
     clock = sinon.useFakeTimers();
@@ -52,12 +53,14 @@ describe('Fleet API polling', () => {
     adapter.wakeUpVehicle = sinon.stub().resolves('online');
     requests = [];
     states = { A: 'online', B: 'asleep' };
+    vehicleData = { A: {}, B: {} };
     adapter.requestClient = async ({ url }) => {
       const { pathname, searchParams } = new URL(url);
       const path = pathname.slice('/api/1/'.length);
       requests.push({ path, endpoints: searchParams.get('endpoints') });
       if (path.startsWith('energy_sites/')) return { data: { response: { time_series: [] } } };
-      const [, vin] = path.split('/');
+      const [, vin, endpoint] = path.split('/');
+      if (endpoint === 'vehicle_data') return { data: { response: vehicleData[vin] } };
       return { data: { response: { state: states[vin] } } };
     };
   });
@@ -151,5 +154,94 @@ describe('Fleet API polling', () => {
     requests.length = 0;
     await adapter.updateDevices();
     expect(paths()).to.include.members(['vehicles/A/vehicle_data', 'vehicles/B', 'energy_sites/12/live_status', 'energy_sites/34/live_status']);
+  });
+
+  describe('driving interval', () => {
+    beforeEach(() => {
+      adapter.config.intervalDrive = 1;
+      vehicleData.A = { drive_state: { shift_state: 'D' } };
+    });
+
+    async function normalPoll(vin = 'A') {
+      await adapter.updateVehicle({ vin }, false, false);
+      requests.length = 0;
+    }
+
+    it('never starts in Park or when disabled', async () => {
+      vehicleData.A.drive_state.shift_state = 'P';
+      await normalPoll();
+      await clock.tickAsync(2000);
+      expect(requests).to.be.empty;
+      adapter.config.intervalDrive = 0;
+      vehicleData.A.drive_state.shift_state = 'D';
+      await normalPoll();
+      await clock.tickAsync(2000);
+      expect(requests).to.be.empty;
+    });
+
+    for (const gear of ['P', '', null, undefined]) {
+      it(`stops on a fast response with gear ${JSON.stringify(gear)} and can restart on a later trip`, async () => {
+        await normalPoll();
+        vehicleData.A = { drive_state: { shift_state: gear } };
+        await clock.tickAsync(3000);
+        expect(requests).to.deep.equal([{ path: 'vehicles/A/vehicle_data', endpoints: 'drive_state' }]);
+        expect(adapter.json2iob.parse).to.have.been.calledWith('A', vehicleData.A);
+        vehicleData.A.drive_state.shift_state = 'R';
+        await normalPoll();
+        await clock.tickAsync(2000);
+        expect(paths()).to.deep.equal(['vehicles/A/vehicle_data', 'vehicles/A/vehicle_data']);
+      });
+    }
+
+    it('stops an existing timer on a regular Park update', async () => {
+      await normalPoll();
+      vehicleData.A.drive_state.shift_state = 'P';
+      await normalPoll();
+      await clock.tickAsync(2000);
+      expect(requests).to.be.empty;
+    });
+
+    for (const state of ['asleep', 'offline']) {
+      it(`stops only the ${state} vehicle when a state check skips vehicle_data`, async () => {
+        states.B = 'online';
+        vehicleData.B = { drive_state: { shift_state: 'R' } };
+        await normalPoll('A');
+        await normalPoll('B');
+        states.A = state;
+        await normalPoll('A');
+        await clock.tickAsync(2000);
+        expect(paths()).to.deep.equal(['vehicles/B/vehicle_data', 'vehicles/B/vehicle_data']);
+        expect(adapter.wakeUpVehicle).not.to.have.been.called;
+      });
+    }
+
+    it('stops if the fast poll reports sleep even with stale drive data', async () => {
+      await normalPoll();
+      vehicleData.A.state = 'asleep';
+      await clock.tickAsync(3000);
+      expect(paths()).to.deep.equal(['vehicles/A/vehicle_data']);
+    });
+
+    it('backs off until the next regular poll when the fast endpoint reports unavailable', async () => {
+      await normalPoll();
+      adapter.requestClient = sinon.stub().rejects({ response: { status: 408 } });
+      await clock.tickAsync(3000);
+      expect(adapter.requestClient).to.have.been.calledOnce;
+    });
+
+    it('keeps one timer across normal polls and location responses without gear information', async () => {
+      await normalPoll();
+      await normalPoll();
+      vehicleData.A = { drive_state: { latitude: 12 } };
+      await adapter.updateVehicle({ vin: 'A' }, false, true);
+      requests.length = 0;
+      vehicleData.A = { drive_state: { shift_state: 'D' } };
+      await clock.tickAsync(2000);
+      expect(paths()).to.deep.equal(['vehicles/A/vehicle_data', 'vehicles/A/vehicle_data']);
+      await adapter.onUnload(() => {});
+      requests.length = 0;
+      await clock.tickAsync(2000);
+      expect(requests).to.be.empty;
+    });
   });
 });
