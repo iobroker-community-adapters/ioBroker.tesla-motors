@@ -4,6 +4,7 @@ const utils = require('@iobroker/adapter-core');
 const axios = require('axios').default;
 const qs = require('qs');
 const Json2iob = require('./lib/json2iob');
+const { aggregateEnergy, isExcluded } = require('./lib/energy');
 const { loadProtos, TeslaCommandSigner, parseECKeyFromPem } = require('./lib/teslaSign');
 const { FleetTelemetryManager } = require('./lib/fleetTelemetry');
 const {
@@ -546,13 +547,12 @@ class Teslamotors extends utils.Adapter {
         this.idArray = [];
         this.log.info(`Found ${res.data.response.length} devices`);
         for (const device of res.data.response) {
-          const id = device.vin || device.id;
           if (!device.id && !device.vin) {
             this.log.info('No ID found for device ' + JSON.stringify(device));
             continue;
           }
-          const excludeList = this.config.excludeDeviceList.replace(/\s/g, '').split(',');
-          if (excludeList.includes(id)) {
+          const id = String(device.vin || device.id);
+          if (isExcluded(this.config.excludeDeviceList, id)) {
             this.log.info('Skip device ' + id);
             continue;
           }
@@ -628,7 +628,7 @@ class Teslamotors extends utils.Adapter {
               this.log.warn('No energy_site_id found for device ' + JSON.stringify(device));
               continue;
             }
-            const deviceId = device.id_s || device.id;
+            const deviceId = String(device.id_s || device.id);
             this.vin2id[id] = deviceId;
             this.id2vin[deviceId] = id;
             this.idArray.push({
@@ -1396,45 +1396,8 @@ class Teslamotors extends utils.Adapter {
           const preferedArrayName = 'timestamp';
           let forceIndex = false;
 
-          if (element.path.includes('lifetime')) {
-            for (const serie of data.time_series) {
-              if (!data.total) {
-                data.total = JSON.parse(JSON.stringify(serie));
-              } else {
-                for (const key in serie) {
-                  if (typeof serie[key] === 'number') {
-                    data.total[key] += serie[key];
-                  } else {
-                    data.total[key] = serie[key];
-                  }
-                }
-              }
-            }
-          }
-          if (element.path.includes('energy_history')) {
-            const totals = {};
-            for (const serie of data.time_series) {
-              let date = serie.timestamp.split('T')[0];
-              if (element.path.includes('lifetime')) {
-                date = serie.timestamp.slice(0, 4);
-              }
-              if (!totals[date]) {
-                totals[date] = JSON.parse(JSON.stringify(serie));
-              } else {
-                for (const key in serie) {
-                  if (typeof serie[key] === 'number') {
-                    totals[date][key] += serie[key];
-                  } else {
-                    totals[date][key] = serie[key];
-                  }
-                }
-              }
-            }
-            const totalArray = [];
-            for (const key in totals) {
-              totalArray.push(totals[key]);
-            }
-            data.time_series = totalArray;
+          if (element.path.includes('lifetime') || element.path.includes('energy_history')) {
+            aggregateEnergy(data, element.path);
           }
           if (element.path.includes('history')) {
             forceIndex = true;
