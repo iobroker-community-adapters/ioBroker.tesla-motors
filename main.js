@@ -11,7 +11,7 @@ const {
   isFleetTelemetryAdminCommand,
 } = require('./lib/fleetTelemetryConfig');
 const { removeVehicleTokens } = require('./lib/teslaResponse');
-const { getMissingScopesHint, isMissingScopesError } = require('./lib/oauthError');
+const { getMissingScopesHint, getRefreshRetryDelay, isMissingScopesError } = require('./lib/oauthError');
 const {
   buildFleetVehicleCommandPayload,
   getVehicleCommandProtocolRequiredFromProduct,
@@ -25,6 +25,11 @@ const FLEET_API_REGIONS = {
   cn: 'https://fleet-api.prd.cn.vn.cloud.tesla.cn',
 };
 const FLEET_AUTH_URL = 'https://fleet-auth.prd.vn.cloud.tesla.com';
+const REAUTHORIZE = 'Enable "Reset Login/Token Information", save once, then use a new Auth Link and grant offline_access.';
+
+function hasToken(value) {
+  return typeof value === 'string' && value.trim().length > 0;
+}
 
 // Vehicle data endpoints to request (like HA coordinator.py:40-47)
 const VEHICLE_ENDPOINTS = ['charge_state', 'climate_state', 'drive_state', 'vehicle_state', 'vehicle_config'];
@@ -44,6 +49,12 @@ class Teslamotors extends utils.Adapter {
     this.on('unload', this.onUnload.bind(this));
 
     this.session = {};
+    this.sessionSavePending = false;
+    this.refreshInProgress = null;
+    this.refreshTokenTimeout = null;
+    this.refreshTokenExpiry = null;
+    this.unloading = false;
+    this.updateInterval = null;
     this.sleepTimes = {};
     this.lastStates = {};
     this.lastActive = {};
@@ -276,15 +287,22 @@ class Teslamotors extends utils.Adapter {
       // Scopes from JWT (like HA __init__.py:82)
       if (payload.scp) {
         this.scopes = payload.scp;
-        this.log.debug('Scopes from JWT: ' + this.scopes.join(', '));
       }
-    } catch (error) {
-      this.log.warn('Failed to parse JWT token: ' + error.message);
+    } catch {
+      this.log.warn('Failed to parse JWT token');
     }
   }
 
   async saveSession() {
-    await this.setStateAsync('info.fleetSession', JSON.stringify(this.session), true);
+    try {
+      await this.setStateAsync('info.fleetSession', JSON.stringify(this.session), true);
+      this.sessionSavePending = false;
+      return true;
+    } catch {
+      this.log.error('Failed to save Fleet session');
+      this.sessionSavePending = true;
+      return false;
+    }
   }
 
   /**
@@ -377,45 +395,11 @@ class Teslamotors extends utils.Adapter {
         this.log.info('Login Token resetted');
         this.terminate();
       }
+      return;
     }
 
-    // Load fleet session from state
-    const sessionState = await this.getStateAsync('info.fleetSession');
-    if (sessionState && sessionState.val) {
-      try {
-        this.session = JSON.parse(String(sessionState.val));
-        this.log.info('Fleet session loaded');
-        this.log.info('Refresh session');
-        await this.refreshToken(true);
-      } catch (e) {
-        this.log.warn('Failed to parse fleet session: ' + e.message);
-      }
-    } else {
-      // Migration: load from native config (old storage)
-      const obj = await this.getForeignObjectAsync(adapterConfigId);
-      if (obj && obj.native.fleetSession && obj.native.fleetSession.refresh_token) {
-        this.session = obj.native.fleetSession;
-        this.log.info('Fleet session migrated from native config');
-        await this.saveSession();
-        this.log.info('Refresh session');
-        await this.refreshToken(true);
-      }
-    }
-
-    this.updateInterval = null;
-    this.reLoginTimeout = null;
-    this.refreshTokenTimeout = null;
-
-    this.subscribeStates('*');
-
-    if (!this.session.access_token) {
-      this.log.info('Initial login');
-      await this.login();
-    }
-    if (this.session.access_token) {
-      // Parse JWT for region and scopes
-      this.parseJwtToken(this.session.access_token);
-
+    if (await this.startSession(adapterConfigId)) {
+      this.subscribeStates('*');
       this.log.info('Receive device list');
       await this.getDeviceList();
 
@@ -455,75 +439,121 @@ class Teslamotors extends utils.Adapter {
       } else {
         this.log.info('Location interval is less than 10s. Skip location update');
       }
-      const intervalTime = this.session.expires_in ? (this.session.expires_in - 200) * 1000 : 3000 * 1000;
-      this.refreshTokenInterval = this.setInterval(() => {
-        this.refreshToken();
-      }, intervalTime);
     }
+  }
+
+  /**
+   * Choose exactly one grant. Older versions could write "{}" on unload,
+   * even before the user had supplied the first Code URL.
+   *
+   * @param {string} adapterConfigId
+   */
+  async startSession(adapterConfigId) {
+    const state = await this.getStateAsync('info.fleetSession');
+    if (state?.val) {
+      try {
+        const saved = JSON.parse(String(state.val));
+        if (!saved || typeof saved !== 'object' || Array.isArray(saved)) throw new Error('Invalid Fleet session');
+        this.session = saved;
+      } catch {
+        this.log.error('Cannot read the stored Fleet session. ' + REAUTHORIZE);
+        return false;
+      }
+    } else {
+      const obj = await this.getForeignObjectAsync(adapterConfigId);
+      if (hasToken(obj?.native.fleetSession?.refresh_token)) {
+        this.session = obj.native.fleetSession;
+        await this.saveSession();
+        this.log.info('Fleet session migrated from native config');
+      }
+    }
+
+    if (hasToken(this.session.refresh_token)) {
+      return this.refreshToken(true);
+    }
+    return this.login();
   }
 
   /**
    * Fleet API OAuth login (no PKCE, uses client_id + client_secret).
    */
   async login() {
-    if (!this.config.codeUrl) {
+    if (this.unloading) return false;
+    if (Object.keys(this.session).length) {
+      this.log.error('No usable Fleet refresh token. ' + REAUTHORIZE);
+      return false;
+    }
+    if (!hasToken(this.config.codeUrl)) {
       this.log.info('Waiting for codeURL please visit instance settings and copy url after login');
-      return;
+      return false;
     }
     if (!this.config.clientId || !this.config.clientSecret) {
       this.log.error('clientId and clientSecret are required for Fleet API login');
-      return;
+      return false;
     }
 
-    let code;
+    const code = qs.parse(this.config.codeUrl.split('?')[1]).code;
+    if (!hasToken(code)) {
+      this.log.error('Invalid Code URL. Generate a new Auth Link and copy the complete callback URL.');
+      return false;
+    }
+
+    // The provider may consume the code even if the response never reaches
+    // us. Persist a non-secret marker before sending it, also across restarts.
+    this.session = { reauthorizationRequired: true };
+    if (!(await this.saveSession()) || this.unloading) return false;
+
+    let data;
     try {
-      const queryParams = qs.parse(this.config.codeUrl.split('?')[1]);
-      code = queryParams.code;
+      data = await this.requestToken({
+        grant_type: 'authorization_code',
+        client_id: this.config.clientId,
+        client_secret: this.config.clientSecret,
+        code,
+        audience: this.getFleetApiBaseUrl(),
+        redirect_uri: 'https://auth.tesla.com/void/callback',
+      });
     } catch (error) {
-      this.log.error(error);
-      this.log.error('Invalid codeURL please visit instance settings and copy url after login');
-      return;
+      if (!this.logMissingScopesHint(error, 'Fleet API login failed')) {
+        this.log.error('Fleet API login failed. ' + REAUTHORIZE);
+      }
+      return false;
     }
+    this.log.info('Login successful');
+    return this.acceptSession(data);
+  }
 
-    const data = {
-      grant_type: 'authorization_code',
-      client_id: this.config.clientId,
-      client_secret: this.config.clientSecret,
-      code: code,
-      audience: this.getFleetApiBaseUrl(),
-      redirect_uri: 'https://auth.tesla.com/void/callback',
-    };
-    this.log.debug(JSON.stringify(data));
-    await this.requestClient({
+  async requestToken(grant) {
+    const { data } = await this.requestClient({
       method: 'post',
       url: FLEET_AUTH_URL + '/oauth2/v3/token',
+      timeout: 30000,
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      data: qs.stringify(data),
-    })
-      .then(async (res) => {
-        this.log.debug(JSON.stringify(res.data));
-        this.session = res.data;
-        this.parseJwtToken(this.session.access_token);
-        this.log.info('Login successful');
-        this.setState('info.connection', true, true);
+      data: qs.stringify(grant),
+    });
+    if (!hasToken(data?.access_token)) throw new Error('Missing Fleet access token');
+    return data;
+  }
 
-        // Persist session immediately
-        await this.saveSession();
-        return res.data;
-      })
-      .catch(async (error) => {
-        this.setState('info.connection', false, true);
-        this.log.error(error);
-        if (error.response) {
-          this.log.error(JSON.stringify(error.response.data));
-        }
-        if (this.logMissingScopesHint(error, 'Fleet API login failed')) {
-          return;
-        }
-        if (error.response && error.response.status === 403) {
-          this.log.error('Please relogin in the settings and copy a new codeURL');
-        }
-      });
+  async acceptSession(session) {
+    this.session = session;
+    // Persist rotation before any further calls, including a concurrent 401.
+    await this.saveSession();
+    if (this.unloading) return false;
+    this.parseJwtToken(session.access_token);
+    this.setState('info.connection', true, true);
+    if (hasToken(session.refresh_token)) {
+      const lifetime = Number(session.expires_in);
+      // Recompute after each grant. Avoid negative or overflowing Node timers.
+      const seconds = Number.isFinite(lifetime) && lifetime > 0 ? Math.max(10, lifetime / 2, lifetime - 200) : 3000;
+      this.refreshTokenExpiry = this.setTimeout(() => {
+        this.refreshTokenExpiry = null;
+        this.refreshToken();
+      }, Math.min(2147483647, seconds * 1000));
+    } else {
+      this.log.warn('Tesla did not return a refresh token. Automatic renewal is disabled. ' + REAUTHORIZE);
+    }
+    return true;
   }
 
   /**
@@ -874,6 +904,7 @@ class Teslamotors extends utils.Adapter {
    * Energy Sites: live_status, site_info, calendar_history (like HA coordinator.py:175-181).
    */
   async updateDevices(forceUpdate, location = false) {
+    if (!this.session.access_token) return;
     this.log.debug('updateDevices start (forceUpdate=' + forceUpdate + ', location=' + location + ', devices=' + this.idArray.length + ')');
     const fleetBase = this.getFleetApiBaseUrl();
 
@@ -1480,6 +1511,7 @@ class Teslamotors extends utils.Adapter {
    * Update drive state for a vehicle via Fleet API.
    */
   async updateDrive(vin) {
+    if (!this.session.access_token) return;
     try {
       const res = await this.requestClient({
         method: 'get',
@@ -1527,70 +1559,85 @@ class Teslamotors extends utils.Adapter {
     return state;
   }
 
+  clearTokenTimers() {
+    if (this.refreshTokenTimeout) this.clearTimeout(this.refreshTokenTimeout);
+    if (this.refreshTokenExpiry) this.clearTimeout(this.refreshTokenExpiry);
+    this.refreshTokenTimeout = null;
+    this.refreshTokenExpiry = null;
+  }
+
   /**
-   * Token refresh via Fleet API.
-   * Refresh tokens are single-use - always save the new one!
+   * Startup, expiry and 401 handling must share one request and state write:
+   * a second simultaneous grant would consume the same single-use token.
    */
-  async refreshToken(firstStart) {
+  async refreshToken(firstStart = false) {
+    if (this.refreshInProgress) return this.refreshInProgress;
+    if (this.unloading || !hasToken(this.session.refresh_token)) return false;
     if (!this.config.clientId) {
       this.log.error('clientId is required for token refresh');
-      return;
+      return false;
     }
-    await this.requestClient({
-      method: 'post',
-      url: FLEET_AUTH_URL + '/oauth2/v3/token',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      data: qs.stringify({
+    this.clearTokenTimers();
+    this.refreshInProgress = this.refreshSession(firstStart);
+    try {
+      return await this.refreshInProgress;
+    } finally {
+      this.refreshInProgress = null;
+    }
+  }
+
+  async refreshSession(firstStart) {
+    let data;
+    try {
+      data = await this.requestToken({
         grant_type: 'refresh_token',
         client_id: this.config.clientId,
         refresh_token: this.session.refresh_token,
-      }),
-    })
-      .then(async (res) => {
-        this.log.debug(JSON.stringify(res.data));
-        this.session.access_token = res.data.access_token;
-        this.session.expires_in = res.data.expires_in;
-        // Refresh tokens are single-use - save the new one
-        if (res.data.refresh_token) {
-          this.session.refresh_token = res.data.refresh_token;
-          this.log.debug('New refresh token saved');
-        }
-        this.parseJwtToken(this.session.access_token);
-        this.setState('info.connection', true, true);
-
-        // Persist new session immediately (refresh token is single-use!)
-        await this.saveSession();
-        return res.data;
-      })
-      .catch(async (error) => {
-        this.setState('info.connection', false, true);
-        this.log.error('refresh token failed');
-        this.log.error(error);
-        if (error.code === 'ENOTFOUND') {
-          this.log.error('No connection to Tesla server please check your connection');
-          return;
-        }
-        if (error.response && error.response.status >= 400 && error.response.status < 500) {
-          this.session = {};
-          error.response && this.log.error(JSON.stringify(error.response.data));
-          this.log.error('Start relogin in 1min');
-          this.reLoginTimeout = this.setTimeout(() => {
-            this.login();
-          }, 1000 * 60 * 1);
-        } else if (firstStart) {
-          this.log.error('No connection to tesla server restart adapter in 1min');
-          this.reLoginTimeout = this.setTimeout(() => {
-            this.restart();
-          }, 1000 * 60 * 1);
-        }
       });
+    } catch (error) {
+      if (this.unloading) return false;
+      this.setState('info.connection', false, true);
+      const delay = getRefreshRetryDelay(error);
+      const status = error?.response?.status;
+      const context = 'Fleet token refresh failed' + (Number.isInteger(status) ? ` (HTTP ${status})` : '');
+      if (delay) {
+        this.log.warn(`${context}. Retrying in ${Math.ceil(delay / 1000)} seconds.`);
+        this.refreshTokenTimeout = this.setTimeout(() => {
+          this.refreshTokenTimeout = null;
+          // On startup discovery and polling have not yet been initialized.
+          if (firstStart) this.restart();
+          else this.refreshToken();
+        }, delay);
+      } else {
+        if (!this.logMissingScopesHint(error, context)) this.log.error(`${context}. ${REAUTHORIZE}`);
+        // A bad client configuration is not proof the grant was revoked.
+        // Stop using this session, but only invalidate known rejected grants on disk.
+        if (['invalid_grant', 'invalid_refresh_token', 'invalid_token'].includes(error?.response?.data?.error)) {
+          this.session = { reauthorizationRequired: true };
+          await this.saveSession();
+        } else {
+          delete this.session.access_token;
+        }
+      }
+      return false;
+    }
+    return this.acceptSession({
+      ...this.session,
+      ...data,
+      refresh_token: hasToken(data.refresh_token) ? data.refresh_token : this.session.refresh_token,
+    });
   }
 
   /**
    * Schedule a token refresh in 30 seconds (deduped).
    */
   scheduleTokenRefresh() {
-    if (this.refreshTokenTimeout) return;
+    if (this.unloading || this.refreshInProgress || this.refreshTokenTimeout) return;
+    if (!hasToken(this.session.refresh_token)) {
+      delete this.session.access_token;
+      this.setState('info.connection', false, true);
+      return;
+    }
     this.log.info('Received 401 error. Refresh Token in 30 seconds');
     this.refreshTokenTimeout = this.setTimeout(() => {
       this.refreshTokenTimeout = null;
@@ -2145,23 +2192,24 @@ class Teslamotors extends utils.Adapter {
    */
   async onUnload(callback) {
     try {
+      this.unloading = true;
+      this.clearTokenTimers();
       this.setState('info.connection', false, true);
       Object.keys(this.updateIntervalDrive).forEach((element) => {
         this.clearInterval(this.updateIntervalDrive[element]);
       });
       this.updateInterval && this.clearInterval(this.updateInterval);
       this.refreshTimeout && this.clearTimeout(this.refreshTimeout);
-      this.reLoginTimeout && this.clearTimeout(this.reLoginTimeout);
-      this.refreshTokenTimeout && this.clearTimeout(this.refreshTokenTimeout);
       this.locationInterval && this.clearInterval(this.locationInterval);
-      this.refreshTokenInterval && this.clearInterval(this.refreshTokenInterval);
       if (this.telemetryManager) {
         await this.telemetryManager.stop();
       }
       await this.setStateAsync('info.telemetryConnected', false, true);
-      this.log.info('Save login session');
-      await this.saveSession();
-      this.log.debug('Session saved');
+      // Allow an in-flight rotation to persist its replacement before exit.
+      if (this.refreshInProgress) await this.refreshInProgress;
+      // Login and refresh save immediately. Never overwrite the state with
+      // an empty or stale session just because the adapter is stopping.
+      if (this.sessionSavePending) await this.saveSession();
       callback();
     } catch (_e) {
       callback();
@@ -2175,6 +2223,7 @@ class Teslamotors extends utils.Adapter {
   async onStateChange(id, state) {
     if (state) {
       if (!state.ack) {
+        if (!this.session.access_token) return;
         if (id.indexOf('.remote.') === -1) {
           this.log.warn('No remote command');
           return;

@@ -52,6 +52,13 @@ The adapter admin UI guides you through 4 steps:
 
 **Warning:** Never share this URL with anyone! It grants access to your Tesla account.
 
+Tesla accepts each authorization code only once. Grant **offline_access** on
+the consent page so the adapter can renew the session. If Tesla returns only
+an access token, the adapter can use it for the current run but cannot renew it.
+If the code exchange fails or Tesla rejects the refresh token, follow the reset
+steps below before using a new Auth Link. Temporary refresh failures (including
+HTTP 429) are retried without reusing the Code URL.
+
 #### Re-authorize after changing Tesla scopes
 
 If you add or change scopes in the Tesla Developer App later, the existing
@@ -299,6 +306,7 @@ Diagnostic states are available under `tesla-motors.0.info.*`:
 ## Changelog
 ### **WORK IN PROGRESS**
 - (copilot) Adapter requires node.js >= 22.19.0 now
+- (ChrMaass) Avoid empty or overlapping Fleet token refreshes and keep the session on temporary errors. Never retry a used Code URL or log OAuth credentials.
 
 ### 3.2.2 (2026-07-27)
 
