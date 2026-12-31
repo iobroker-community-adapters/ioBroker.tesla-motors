@@ -344,6 +344,7 @@ Diagnostic states are available under `tesla-motors.0.info.*`:
 
 ## Changelog
 ### **WORK IN PROGRESS**
+- (copilot) Adapter requires node.js >= 22.22.2 now
 
 ### 3.3.0 (2026-12-26)
 - (copilot) Adapter requires node.js >= 22.19.0 now
