@@ -384,7 +384,7 @@ Diagnostic states are available under `tesla-motors.0.info.*`:
 
 MIT License
 
-Copyright (c) 2026 iobroker-community-adapters <iobroker-community-adapters@gmx.de>  
+Copyright (c) 2026-2027 iobroker-community-adapters <iobroker-community-adapters@gmx.de>  
 Copyright (c) 2021-2025 iobroker-community
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
